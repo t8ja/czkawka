@@ -5,21 +5,24 @@ This directory contains an Arch Linux `PKGBUILD` and `.SRCINFO` for `czkawka-t8j
 - `czkawka_cli` (`/usr/bin/czkawka_cli`) + bash, zsh, and fish completions
 - `krokiet` (`/usr/bin/krokiet`) + `.desktop` launcher, SVG icon, and AppStream metainfo
 
-## Install immediately with `yay` (no AUR publishing required)
+## Install immediately (no AUR publishing required)
 
-You do not need to publish to the AUR to install this package with `yay`:
+All build and runtime dependencies (`cargo`, `git`, `fontconfig`, `gcc-libs`, `glibc`, `hicolor-icon-theme`) are in the official Arch repositories, so `makepkg -si` handles dependency installation and pacman integration directly:
 
 ```bash
 mkdir -p /tmp/czkawka-t8ja-git && cd /tmp/czkawka-t8ja-git
 curl -fsSLO https://raw.githubusercontent.com/t8ja/czkawka/master/packaging/aur/PKGBUILD
-yay -Bi .
+makepkg -si
 ```
 
 Or if you already cloned this repository locally:
 
 ```bash
-yay -Bi packaging/aur
+cd packaging/aur
+makepkg -si
 ```
+
+Note: `yay -Bi .` fails on plain non-git directories (known `yay` bug where it runs `git reset` on the build directory). Use `makepkg -si` for local builds, or `yay -S czkawka-t8ja-git` if you publish it to the AUR below.
 
 To also install optional `ffmpeg` support for Opus/WMA/APE/WavPack verification, lossless remux repair, and similar videos:
 
@@ -27,11 +30,11 @@ To also install optional `ffmpeg` support for Opus/WMA/APE/WavPack verification,
 sudo pacman -S --needed ffmpeg
 ```
 
-To update later after new commits are pushed to `t8ja/czkawka`:
+To rebuild and update later after new commits are pushed to `t8ja/czkawka`:
 
 ```bash
 cd /tmp/czkawka-t8ja-git
-yay -Bi .
+makepkg -sif
 ```
 
 ## Optional: Publish to the AUR (for `yay -S czkawka-t8ja-git`)
