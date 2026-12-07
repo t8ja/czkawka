@@ -1,0 +1,103 @@
+# Maintainer: t8ja <https://github.com/t8ja>
+pkgname=czkawka-t8ja-git
+_pkgname=czkawka
+pkgver=12.0.2.r0.g8b278d0
+pkgrel=1
+pkgdesc='Multi-functional duplicate finder, broken-file verifier/repairer, and media cleaner (t8ja fork: czkawka_cli + krokiet)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/t8ja/czkawka'
+license=('MIT' 'GPL-3.0-only' 'CC-BY-4.0')
+depends=(
+    'fontconfig'
+    'gcc-libs'
+    'glibc'
+    'hicolor-icon-theme'
+)
+makedepends=(
+    'cargo'
+    'git'
+)
+optdepends=(
+    'ffmpeg: audio/video broken-file verification, extra audio codecs (Opus/WMA/APE/WavPack), lossless remux repair, and similar videos'
+)
+provides=(
+    'czkawka'
+    'czkawka-cli'
+    'krokiet'
+)
+conflicts=(
+    'czkawka-cli'
+    'czkawka-cli-bin'
+    'czkawka-git'
+    'krokiet'
+    'krokiet-bin'
+    'krokiet-git'
+)
+options=('!lto')
+source=("${_pkgname}::git+https://github.com/t8ja/czkawka.git")
+sha256sums=('SKIP')
+
+pkgver() {
+    cd "${srcdir}/${_pkgname}"
+    if git describe --long --tags --abbrev=7 >/dev/null 2>&1; then
+        git describe --long --tags --abbrev=7 | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
+    else
+        local ver
+        ver=$(sed -nE 's/^version = "([^"]+)"/\1/p' czkawka_core/Cargo.toml | head -n1)
+        printf "%s.r%s.g%s" "${ver:-0}" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+    fi
+}
+
+prepare() {
+    cd "${srcdir}/${_pkgname}"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd "${srcdir}/${_pkgname}"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --frozen --release --bin czkawka_cli --bin krokiet
+
+    mkdir -p target/completions
+    target/release/czkawka_cli completions bash > target/completions/czkawka_cli.bash
+    target/release/czkawka_cli completions zsh > target/completions/_czkawka_cli
+    target/release/czkawka_cli completions fish > target/completions/czkawka_cli.fish
+}
+
+package() {
+    cd "${srcdir}/${_pkgname}"
+
+    install -Dm755 target/release/czkawka_cli "${pkgdir}/usr/bin/czkawka_cli"
+    install -Dm755 target/release/krokiet "${pkgdir}/usr/bin/krokiet"
+
+    install -Dm644 target/completions/czkawka_cli.bash \
+        "${pkgdir}/usr/share/bash-completion/completions/czkawka_cli"
+    install -Dm644 target/completions/_czkawka_cli \
+        "${pkgdir}/usr/share/zsh/site-functions/_czkawka_cli"
+    install -Dm644 target/completions/czkawka_cli.fish \
+        "${pkgdir}/usr/share/fish/vendor_completions.d/czkawka_cli.fish"
+
+    install -Dm644 data/io.github.qarmin.krokiet.desktop \
+        "${pkgdir}/usr/share/applications/io.github.qarmin.krokiet.desktop"
+    install -Dm644 data/icons/io.github.qarmin.krokiet.svg \
+        "${pkgdir}/usr/share/icons/hicolor/scalable/apps/io.github.qarmin.krokiet.svg"
+    install -Dm644 data/io.github.qarmin.krokiet.metainfo.xml \
+        "${pkgdir}/usr/share/metainfo/io.github.qarmin.krokiet.metainfo.xml"
+
+    install -Dm644 LICENSE_MIT_EVERYTHING_OUTSIDE_ANY_CARGO_APP_LIBRARY \
+        "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE_MIT"
+    install -Dm644 LICENSE_CC_BY_4_ICONS \
+        "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE_CC_BY_4_ICONS"
+    install -Dm644 czkawka_core/LICENSE_MIT \
+        "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE_MIT_CORE"
+    install -Dm644 czkawka_cli/LICENSE_MIT \
+        "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE_MIT_CLI"
+    install -Dm644 krokiet/LICENSE_MIT_CODE \
+        "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE_MIT_KROKIET"
+    install -Dm644 krokiet/LICENSE_GPL_APP \
+        "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE_GPL_KROKIET"
+    install -Dm644 krokiet/LICENSE_CC_BY_4_AUDIO_FILES \
+        "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE_CC_BY_4_AUDIO_FILES"
+}
