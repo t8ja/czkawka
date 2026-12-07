@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 use crossbeam_channel::Sender;
 use fun_time::fun_time;
 use indexmap::{IndexMap, IndexSet};
-use log::debug;
+use log::{debug, warn};
 use rayon::prelude::*;
 use rusty_chromaprint::{Configuration, match_fingerprints};
 use similario_core::SignatureConfig;
@@ -17,6 +17,7 @@ use crate::common::audio_fingerprint::calc_fingerprint_and_duration;
 use crate::common::cache::{CACHE_VERSION, CACHE_VIDEO_VERSION, load_and_split_cache_generalized_by_path, save_and_connect_cache_generalized_by_path};
 use crate::common::config_cache_path::get_config_cache_path;
 use crate::common::dir_traversal::{DirTraversalBuilder, DirTraversalResult, inode, take_1_per_inode};
+use crate::common::hardware::run_with_io_schedule;
 use crate::common::model::{ToolType, WorkContinueStatus};
 use crate::common::progress_data::{CacheLoadPhase, ProgressData, SimilarVideosMode, SimilarVideosStage, ToolStage};
 use crate::common::progress_stop_handler::{check_if_stop_received, prepare_thread_handler_common};
@@ -422,36 +423,46 @@ impl SimilarVideos {
         );
         let configuration = &self.audio_config;
 
+        let scan_roots = self.common_data.directories.included_directories.clone();
         let non_cached_vec: Vec<_> = non_cached_files_to_check.into_iter().collect();
-        let mut vec_audio_entries: Vec<VideoAudioEntry> = non_cached_vec
-            .into_par_iter()
-            .with_max_len(2)
-            .map(|(path, mut audio_entry)| {
-                if check_if_stop_received(stop_flag) {
-                    return None;
-                }
-
-                let size = audio_entry.size;
-                let res = run_with_long_operation_warnings("similar_videos_audio_fingerprint", &path, || calc_fingerprint_and_duration(&path, configuration, stop_flag));
-                progress_handler.increase_size(size);
-                progress_handler.increase_items(1);
-
-                match res {
-                    Err(_e) => {
-                        // error!("Can't calculate audio fingerprint: {}", e);
-                        Some(None)
+        let fingerprint_results: Vec<Result<VideoAudioEntry, String>> = run_with_io_schedule(&scan_roots, || {
+            non_cached_vec
+                .into_par_iter()
+                .with_max_len(2)
+                .map(|(path, mut audio_entry)| {
+                    if check_if_stop_received(stop_flag) {
+                        return None;
                     }
-                    Ok(None) => None,
-                    Ok(Some((fingerprint, duration_seconds))) => {
-                        audio_entry.fingerprint = fingerprint;
-                        audio_entry.audio_duration_seconds = duration_seconds;
-                        Some(Some(audio_entry))
+
+                    let size = audio_entry.size;
+                    let res = run_with_long_operation_warnings("similar_videos_audio_fingerprint", &path, || calc_fingerprint_and_duration(&path, configuration, stop_flag));
+                    progress_handler.increase_size(size);
+                    progress_handler.increase_items(1);
+
+                    match res {
+                        Err(e) => {
+                            warn!("Can't calculate audio fingerprint for \"{path}\": {e}");
+                            Some(Err(flc!("core_audio_fingerprint_failed", file = path, reason = e)))
+                        }
+                        Ok(None) => None,
+                        Ok(Some((fingerprint, duration_seconds))) => {
+                            audio_entry.fingerprint = fingerprint;
+                            audio_entry.audio_duration_seconds = duration_seconds;
+                            Some(Ok(audio_entry))
+                        }
                     }
-                }
-            })
-            .while_some()
-            .flatten()
-            .collect();
+                })
+                .while_some()
+                .collect()
+        });
+
+        let mut vec_audio_entries = Vec::with_capacity(fingerprint_results.len());
+        for res in fingerprint_results {
+            match res {
+                Ok(entry) => vec_audio_entries.push(entry),
+                Err(warning) => self.common_data.text_messages.warnings.push(warning),
+            }
+        }
 
         progress_handler.join_thread();
 
@@ -479,7 +490,7 @@ impl SimilarVideos {
         let audio_min_duration_seconds = self.params.audio_min_duration_seconds;
         let entries: Vec<VideoAudioEntry> = mem::take(&mut self.audio_to_check)
             .into_values()
-            .filter(|e| e.audio_duration_seconds >= audio_min_duration_seconds)
+            .filter(|e| !e.fingerprint.is_empty() && e.audio_duration_seconds >= audio_min_duration_seconds)
             .collect();
 
         let mode = if self.params.check_audio_content {

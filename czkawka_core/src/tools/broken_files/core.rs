@@ -14,11 +14,12 @@ use rayon::prelude::*;
 
 use crate::common::cache::{CACHE_BROKEN_FILES_VERSION, load_and_split_cache_generalized_by_path, save_and_connect_cache_generalized_by_path};
 use crate::common::consts::{
-    AUDIO_FILES_CONTENT_EXTENSIONS, BZ2_FILES_EXTENSIONS, FONT_FILES_EXTENSIONS, GZ_FILES_EXTENSIONS, IMAGE_RS_BROKEN_FILES_EXTENSIONS, JSON_FILES_EXTENSIONS,
-    PDF_FILES_EXTENSIONS, SEVENZ_FILES_EXTENSIONS, SVG_FILES_EXTENSIONS, TAR_FILES_EXTENSIONS, TOML_FILES_EXTENSIONS, VIDEO_FILES_EXTENSIONS, XML_FILES_EXTENSIONS,
-    XZ_FILES_EXTENSIONS, YAML_FILES_EXTENSIONS, ZIP_FILES_EXTENSIONS, ZST_FILES_EXTENSIONS,
+    AUDIO_FILES_CONTENT_EXTENSIONS, AUDIO_FILES_FFMPEG_EXTRA_EXTENSIONS, BZ2_FILES_EXTENSIONS, FONT_FILES_EXTENSIONS, GZ_FILES_EXTENSIONS, IMAGE_RS_BROKEN_FILES_EXTENSIONS,
+    JSON_FILES_EXTENSIONS, PDF_FILES_EXTENSIONS, PDN_FILES_EXTENSIONS, SEVENZ_FILES_EXTENSIONS, SVG_FILES_EXTENSIONS, TAR_FILES_EXTENSIONS, TOML_FILES_EXTENSIONS,
+    VIDEO_FILES_EXTENSIONS, XML_FILES_EXTENSIONS, XZ_FILES_EXTENSIONS, YAML_FILES_EXTENSIONS, ZIP_FILES_EXTENSIONS, ZST_FILES_EXTENSIONS,
 };
 use crate::common::dir_traversal::{DirTraversalBuilder, DirTraversalResult};
+use crate::common::hardware::run_with_io_schedule;
 use crate::common::model::{ToolType, WorkContinueStatus};
 use crate::common::process_utils::run_command_interruptible;
 use crate::common::progress_data::{ProgressData, ToolStage};
@@ -26,6 +27,7 @@ use crate::common::progress_stop_handler::{check_if_stop_received, prepare_threa
 use crate::common::tool_data::CommonToolData;
 use crate::common::{create_crash_message_generic, normalize_error_string};
 use crate::helpers::audio_checker;
+use crate::tools::broken_files::pdn::verify_pdn_file;
 use crate::tools::broken_files::{BrokenEntry, BrokenFiles, BrokenFilesParameters, CheckedTypes, CheckedTypesSingle, Info, TypeOfFile};
 
 impl BrokenFiles {
@@ -83,18 +85,44 @@ impl BrokenFiles {
         file_entry
     }
 
-    fn check_broken_zip(mut file_entry: BrokenEntry) -> Option<BrokenEntry> {
-        match File::open(&file_entry.path) {
-            Ok(file) => {
-                let error = match zip::ZipArchive::new(file) {
-                    Err(e) => Some(normalize_error_string(&e.to_string())),
-                    Ok(_) => None,
-                };
-                file_entry.errors.insert(CheckedTypesSingle::Archive, error);
-                Some(file_entry)
-            }
-            Err(_inspected) => None,
-        }
+    fn check_broken_pdn(mut file_entry: BrokenEntry) -> BrokenEntry {
+        let error = verify_pdn_file(&file_entry.path).err().map(|e| normalize_error_string(&e));
+        file_entry.errors.insert(CheckedTypesSingle::Image, error);
+        file_entry
+    }
+
+    fn check_broken_zip(mut file_entry: BrokenEntry) -> BrokenEntry {
+        let error = match File::open(&file_entry.path) {
+            Ok(file) => match zip::ZipArchive::new(file) {
+                Err(e) => Some(normalize_error_string(&e.to_string())),
+                Ok(mut archive) => {
+                    let mut entry_err = None;
+                    for idx in 0..archive.len() {
+                        match archive.by_index(idx) {
+                            Ok(mut entry) => {
+                                if let Err(e) = std::io::copy(&mut entry, &mut std::io::sink()) {
+                                    let entry_name = entry.name().map_or_else(|_| format!("#{idx}"), std::borrow::Cow::into_owned);
+                                    entry_err = Some(normalize_error_string(&format!("Corrupted ZIP entry \"{entry_name}\": {e}")));
+                                    break;
+                                }
+                            }
+                            Err(zip::result::ZipError::UnsupportedArchive(msg)) if msg.contains("Password") => {
+                                // Password-protected entries cannot be decompressed without user credentials.
+                            }
+                            Err(zip::result::ZipError::InvalidPassword) => {}
+                            Err(e) => {
+                                entry_err = Some(normalize_error_string(&e.to_string()));
+                                break;
+                            }
+                        }
+                    }
+                    entry_err
+                }
+            },
+            Err(e) => Some(normalize_error_string(&format!("Failed to open \"{}\": {e}", file_entry.path.to_string_lossy()))),
+        };
+        file_entry.errors.insert(CheckedTypesSingle::Archive, error);
+        file_entry
     }
 
     fn check_broken_7z(mut file_entry: BrokenEntry) -> BrokenEntry {
@@ -106,19 +134,19 @@ impl BrokenFiles {
         file_entry
     }
 
-    fn check_broken_gz(mut file_entry: BrokenEntry) -> Option<BrokenEntry> {
-        match File::open(&file_entry.path) {
+    fn check_broken_gz(mut file_entry: BrokenEntry) -> BrokenEntry {
+        let error = match File::open(&file_entry.path) {
             Ok(file) => {
-                let mut decoder = flate2::read::GzDecoder::new(file);
-                let error = match std::io::copy(&mut decoder, &mut std::io::sink()) {
+                let mut decoder = flate2::read::MultiGzDecoder::new(file);
+                match std::io::copy(&mut decoder, &mut std::io::sink()) {
                     Err(e) => Some(normalize_error_string(&e.to_string())),
                     Ok(_) => None,
-                };
-                file_entry.errors.insert(CheckedTypesSingle::Archive, error);
-                Some(file_entry)
+                }
             }
-            Err(_inspected) => None,
-        }
+            Err(e) => Some(normalize_error_string(&format!("Failed to open \"{}\": {e}", file_entry.path.to_string_lossy()))),
+        };
+        file_entry.errors.insert(CheckedTypesSingle::Archive, error);
+        file_entry
     }
 
     fn check_broken_zst(mut file_entry: BrokenEntry) -> Option<BrokenEntry> {
@@ -281,18 +309,13 @@ impl BrokenFiles {
     }
 
     fn check_broken_audio(mut file_entry: BrokenEntry, stop_flag: &Arc<AtomicBool>) -> Option<Option<BrokenEntry>> {
-        match File::open(&file_entry.path) {
-            Ok(file) => {
-                let error = match audio_checker::parse_audio_file(file, stop_flag) {
-                    Err(audio_checker::AudioCheckError::Other(err_str)) => Some(normalize_error_string(&err_str)),
-                    Ok(None) => return None, // stop flag was set
-                    Err(audio_checker::AudioCheckError::UnsupportedCodec) | Ok(Some(())) => None,
-                };
-                file_entry.errors.insert(CheckedTypesSingle::Audio, error);
-                Some(Some(file_entry))
-            }
-            Err(_inspected) => Some(None),
-        }
+        let error = match audio_checker::parse_audio_file_at_path(&file_entry.path, stop_flag) {
+            Err(audio_checker::AudioCheckError::Other(err_str)) => Some(normalize_error_string(&err_str)),
+            Ok(None) => return None, // stop flag was set
+            Err(audio_checker::AudioCheckError::UnsupportedCodec(_)) | Ok(Some(())) => None,
+        };
+        file_entry.errors.insert(CheckedTypesSingle::Audio, error);
+        Some(Some(file_entry))
     }
     fn check_broken_pdf(mut file_entry: BrokenEntry) -> BrokenEntry {
         let error = match File::open(&file_entry.path) {
@@ -455,7 +478,7 @@ impl BrokenFiles {
 
     fn file_type_to_checked_type_single(file_type: TypeOfFile) -> CheckedTypesSingle {
         match file_type {
-            TypeOfFile::Image => CheckedTypesSingle::Image,
+            TypeOfFile::Image | TypeOfFile::Pdn => CheckedTypesSingle::Image,
             TypeOfFile::ArchiveZip
             | TypeOfFile::Archive7z
             | TypeOfFile::ArchiveGz
@@ -471,7 +494,7 @@ impl BrokenFiles {
         }
     }
 
-    fn check_file(file_entry: BrokenEntry, stop_flag: &Arc<AtomicBool>, checked_types: CheckedTypes) -> Option<Option<BrokenEntry>> {
+    pub(crate) fn check_file(file_entry: BrokenEntry, stop_flag: &Arc<AtomicBool>, checked_types: CheckedTypes) -> Option<Option<BrokenEntry>> {
         let Some(file_type) = check_extension_availability(&file_entry.path) else {
             error!("Unknown file type of: {file_entry:?}");
             debug_assert!(false, "Unknown file type: {:?}", file_entry.path);
@@ -482,9 +505,10 @@ impl BrokenFiles {
 
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| match file_type {
             TypeOfFile::Image => Some(Some(Self::check_broken_image(file_entry))),
-            TypeOfFile::ArchiveZip => Some(Self::check_broken_zip(file_entry)),
+            TypeOfFile::Pdn => Some(Some(Self::check_broken_pdn(file_entry))),
+            TypeOfFile::ArchiveZip => Some(Some(Self::check_broken_zip(file_entry))),
             TypeOfFile::Archive7z => Some(Some(Self::check_broken_7z(file_entry))),
-            TypeOfFile::ArchiveGz => Some(Self::check_broken_gz(file_entry)),
+            TypeOfFile::ArchiveGz => Some(Some(Self::check_broken_gz(file_entry))),
             TypeOfFile::ArchiveTar => Some(Self::check_broken_tar(file_entry)),
             TypeOfFile::ArchiveZst => Some(Self::check_broken_zst(file_entry)),
             TypeOfFile::Font => Some(Self::check_broken_font(file_entry)),
@@ -531,27 +555,30 @@ impl BrokenFiles {
         );
 
         let non_cached_files_to_check = non_cached_files_to_check.into_iter().collect::<Vec<_>>();
+        let scan_roots = self.common_data.directories.included_directories.clone();
 
         debug!("look_for_broken_files - started finding for broken files");
-        let mut vec_file_entry: Vec<BrokenEntry> = non_cached_files_to_check
-            .into_par_iter()
-            .with_max_len(3)
-            .map(|(_, file_entry)| {
-                if check_if_stop_received(stop_flag) {
-                    return None;
-                }
+        let mut vec_file_entry: Vec<BrokenEntry> = run_with_io_schedule(&scan_roots, || {
+            non_cached_files_to_check
+                .into_par_iter()
+                .with_max_len(3)
+                .map(|(_, file_entry)| {
+                    if check_if_stop_received(stop_flag) {
+                        return None;
+                    }
 
-                let size = file_entry.size;
-                let res = Self::check_file(file_entry, stop_flag, checked_types);
+                    let size = file_entry.size;
+                    let res = Self::check_file(file_entry, stop_flag, checked_types);
 
-                progress_handler.increase_items(1);
-                progress_handler.increase_size(size);
+                    progress_handler.increase_items(1);
+                    progress_handler.increase_size(size);
 
-                res
-            })
-            .while_some()
-            .flatten()
-            .collect::<Vec<BrokenEntry>>();
+                    res
+                })
+                .while_some()
+                .flatten()
+                .collect::<Vec<BrokenEntry>>()
+        });
         debug!("look_for_broken_files - ended finding for broken files");
 
         progress_handler.join_thread();
@@ -576,11 +603,45 @@ impl BrokenFiles {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SingleFileIntegrity {
+    Healthy,
+    Corrupted(String),
+    Cancelled,
+}
+
+/// Deeply verify a single arbitrary file on demand without running a full directory scan.
+pub fn check_single_file_integrity(path: &Path, checked_types: CheckedTypes, stop_flag: &Arc<AtomicBool>) -> SingleFileIntegrity {
+    if check_extension_availability(path).is_none() {
+        return SingleFileIntegrity::Healthy;
+    }
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) => return SingleFileIntegrity::Corrupted(normalize_error_string(&format!("Cannot read metadata of \"{}\": {e}", path.to_string_lossy()))),
+    };
+    let entry = BrokenEntry {
+        path: path.to_path_buf(),
+        modified_date: meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs()),
+        size: meta.len(),
+        errors: BTreeMap::new(),
+    };
+    match BrokenFiles::check_file(entry, stop_flag, checked_types) {
+        None => SingleFileIntegrity::Cancelled,
+        Some(None) => SingleFileIntegrity::Healthy,
+        Some(Some(checked)) => {
+            if checked.has_errors() {
+                SingleFileIntegrity::Corrupted(checked.get_error_string())
+            } else {
+                SingleFileIntegrity::Healthy
+            }
+        }
+    }
+}
+
 #[expect(clippy::string_slice)] // Valid, because we address up to the dot, which is known ascii character
-fn check_extension_availability(full_name: &Path) -> Option<TypeOfFile> {
+pub(crate) fn check_extension_availability(full_name: &Path) -> Option<TypeOfFile> {
     let Some(file_name) = full_name.file_name() else {
         error!("Missing file name in file - \"{}\"", full_name.to_string_lossy());
-        debug_assert!(false, "Missing file name in file - \"{}\"", full_name.to_string_lossy());
         return None;
     };
 
@@ -593,6 +654,8 @@ fn check_extension_availability(full_name: &Path) -> Option<TypeOfFile> {
 
     if IMAGE_RS_BROKEN_FILES_EXTENSIONS.contains(&extension_lowercase.as_str()) {
         Some(TypeOfFile::Image)
+    } else if PDN_FILES_EXTENSIONS.contains(&extension_lowercase.as_str()) {
+        Some(TypeOfFile::Pdn)
     } else if ZIP_FILES_EXTENSIONS.contains(&extension_lowercase.as_str()) {
         Some(TypeOfFile::ArchiveZip)
     } else if SEVENZ_FILES_EXTENSIONS.contains(&extension_lowercase.as_str()) {
@@ -621,13 +684,11 @@ fn check_extension_availability(full_name: &Path) -> Option<TypeOfFile> {
         Some(TypeOfFile::ArchiveXz)
     } else if PDF_FILES_EXTENSIONS.contains(&extension_lowercase.as_str()) {
         Some(TypeOfFile::Pdf)
-    } else if AUDIO_FILES_CONTENT_EXTENSIONS.contains(&extension_lowercase.as_str()) {
+    } else if AUDIO_FILES_CONTENT_EXTENSIONS.contains(&extension_lowercase.as_str()) || AUDIO_FILES_FFMPEG_EXTRA_EXTENSIONS.contains(&extension_lowercase.as_str()) {
         Some(TypeOfFile::Audio)
     } else if VIDEO_FILES_EXTENSIONS.contains(&extension_lowercase.as_str()) {
         Some(TypeOfFile::Video)
     } else {
-        error!("File with unknown extension: \"{}\" - {extension_lowercase}", full_name.to_string_lossy());
-        debug_assert!(false, "File with unknown extension - \"{}\" - {extension_lowercase}", full_name.to_string_lossy());
         None
     }
 }

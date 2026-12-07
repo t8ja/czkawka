@@ -1,10 +1,13 @@
-use std::io::Error;
-use std::path::Path;
+use std::fs::File;
+use std::io::{Error, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{fs, io};
 
 use crate::flc;
 
 const MAX_SYMLINK_HARDLINK_ATTEMPTS: u8 = 5;
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn check_if_folder_contains_only_empty_folders<P: AsRef<Path>>(path: P) -> Result<(), String> {
     let path = path.as_ref();
@@ -243,6 +246,139 @@ pub fn debug_save_file(path: &str, data: &str) {
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{data}");
     }
+}
+
+/// RAII guard that removes a temporary file unless explicitly disarmed after commit.
+pub struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+/// Generate a unique sibling temporary path in the same directory as `target`,
+/// preserving `ext_override` (if provided) so external tools like ffmpeg recognize the container.
+pub fn make_sibling_temp_path(target: &Path, ext_override: Option<&str>) -> PathBuf {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    match ext_override {
+        Some(ext) if !ext.is_empty() => parent.join(format!(".{stem}.czkawka_repair_{pid}_{seq}.{ext}")),
+        _ => parent.join(format!(".{stem}.czkawka_repair_{pid}_{seq}.tmp")),
+    }
+}
+
+/// Compute the BLAKE3 hash of `path` using a 256 KiB streaming buffer.
+pub fn blake3_hash_path(path: &Path) -> io::Result<blake3::Hash> {
+    let mut file = File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if let Some(slice) = buf.get(..n) {
+            hasher.update(slice);
+        }
+    }
+    Ok(hasher.finalize())
+}
+
+fn next_backup_path(target: &Path) -> PathBuf {
+    let base = format!("{}.bak", target.to_string_lossy());
+    let candidate = PathBuf::from(&base);
+    if !candidate.exists() {
+        return candidate;
+    }
+    for idx in 1..10_000u32 {
+        let numbered = PathBuf::from(format!("{base}.{idx}"));
+        if !numbered.exists() {
+            return numbered;
+        }
+    }
+    PathBuf::from(format!("{base}.{}", std::process::id()))
+}
+
+/// Atomically replace `target` with `staged_temp`, preserving permissions and optionally
+/// saving a `.bak` copy of the original `target`.
+pub fn atomic_replace_from_temp(staged_temp: &Path, target: &Path, create_backup: bool) -> Result<Option<PathBuf>, String> {
+    if let Ok(meta) = fs::metadata(target) {
+        let _ = fs::set_permissions(staged_temp, meta.permissions());
+    }
+
+    let backup_path = if create_backup && target.exists() {
+        let bak = next_backup_path(target);
+        fs::copy(target, &bak).map_err(|e| format!("Failed to create backup \"{}\": {e}", bak.to_string_lossy()))?;
+        Some(bak)
+    } else {
+        None
+    };
+
+    #[cfg(target_family = "windows")]
+    {
+        if target.exists() {
+            let swap_old = make_sibling_temp_path(target, Some("old"));
+            fs::rename(target, &swap_old).map_err(|e| format!("Failed to stage old file \"{}\": {e}", target.to_string_lossy()))?;
+            if let Err(e) = fs::rename(staged_temp, target) {
+                let _ = fs::rename(&swap_old, target);
+                return Err(format!("Failed to replace \"{}\": {e}", target.to_string_lossy()));
+            }
+            let _ = fs::remove_file(&swap_old);
+            return Ok(backup_path);
+        }
+    }
+
+    fs::rename(staged_temp, target).map_err(|e| format!("Failed to atomically move \"{}\" over \"{}\": {e}", staged_temp.to_string_lossy(), target.to_string_lossy()))?;
+    Ok(backup_path)
+}
+
+/// Copy `healthy_src` into a sibling temp file next to `corrupted_dst`, verify the written
+/// copy's BLAKE3 hash matches `healthy_src`, preserve source mtime, and atomically replace `corrupted_dst`.
+pub fn atomic_copy_replace_verified(healthy_src: &Path, corrupted_dst: &Path, create_backup: bool) -> Result<Option<PathBuf>, String> {
+    let expected_hash = blake3_hash_path(healthy_src).map_err(|e| format!("Failed to hash healthy source \"{}\": {e}", healthy_src.to_string_lossy()))?;
+    let temp_path = make_sibling_temp_path(corrupted_dst, None);
+    let mut guard = TempFileGuard::new(temp_path.clone());
+
+    fs::copy(healthy_src, &temp_path).map_err(|e| format!("Failed to copy \"{}\" to temp file: {e}", healthy_src.to_string_lossy()))?;
+
+    let copied_hash = blake3_hash_path(&temp_path).map_err(|e| format!("Failed to verify copied temp file \"{}\": {e}", temp_path.to_string_lossy()))?;
+    if copied_hash != expected_hash {
+        return Err(format!(
+            "Post-copy BLAKE3 verification mismatch when repairing \"{}\" from \"{}\"",
+            corrupted_dst.to_string_lossy(),
+            healthy_src.to_string_lossy()
+        ));
+    }
+
+    if let Ok(src_meta) = fs::metadata(healthy_src) {
+        let mtime = filetime::FileTime::from_last_modification_time(&src_meta);
+        let _ = filetime::set_file_mtime(&temp_path, mtime);
+    }
+
+    let backup = atomic_replace_from_temp(&temp_path, corrupted_dst, create_backup)?;
+    guard.disarm();
+    Ok(backup)
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
 mod cleaning;
 
 use std::collections::BTreeMap;
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 use std::{fs, mem};
 
@@ -18,7 +18,8 @@ use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
 
 use crate::common::cache::cleaning::{should_clean_cache, update_cleaning_timestamp};
-use crate::common::config_cache_path::open_cache_folder;
+use crate::common::config_cache_path::{get_cache_file_paths, open_cache_folder};
+use crate::common::fs_ops::{TempFileGuard, atomic_replace_from_temp, make_sibling_temp_path};
 use crate::common::tool_data::CommonData;
 use crate::common::traits::ResultEntry;
 use crate::flc;
@@ -33,6 +34,7 @@ pub(crate) const CACHE_BROKEN_FILES_VERSION: u8 = 120;
 pub(crate) const CACHE_VIDEO_OPTIMIZE_VERSION: u8 = 130;
 
 const MEMORY_LIMIT: u64 = 8 * 1024 * 1024 * 1024;
+const CACHE_IO_BUFFER_SIZE: usize = 256 * 1024;
 const CLEANING_TIMESTAMPS_FILE: &str = "cleaning_timestamps.json";
 
 static CACHE_CLEANING_INTERVAL_SECONDS: Lazy<u64> = Lazy::new(|| {
@@ -40,6 +42,32 @@ static CACHE_CLEANING_INTERVAL_SECONDS: Lazy<u64> = Lazy::new(|| {
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(7 * 24 * 60 * 60)
 });
+
+/// Canonical cache lookup key for a filesystem path.
+///
+/// On Windows, normalizes path separators and ASCII casing via [`crate::common::normalize_windows_path`]
+/// so cache entries stay consistent regardless of included-root vs on-disk directory casing (Issue #2155).
+pub(crate) fn cache_path_key(path: &Path) -> String {
+    #[cfg(target_family = "windows")]
+    {
+        crate::common::normalize_windows_path(path).to_string_lossy().into_owned()
+    }
+    #[cfg(not(target_family = "windows"))]
+    {
+        path.to_string_lossy().into_owned()
+    }
+}
+
+pub(crate) fn cache_path_key_str(path: &str) -> String {
+    #[cfg(target_family = "windows")]
+    {
+        cache_path_key(Path::new(path))
+    }
+    #[cfg(not(target_family = "windows"))]
+    {
+        path.to_string()
+    }
+}
 
 fn get_cache_size(file_name: &Path) -> String {
     fs::metadata(file_name).map_or_else(|_| "<unknown size>".to_string(), |metadata| format_size(metadata.len(), BINARY))
@@ -51,42 +79,97 @@ where
     T: Serialize + ResultEntry + Sized + Send + Sync,
 {
     let mut text_messages = Messages::new();
-    if let Some(((file_handler, cache_file), (file_handler_json, cache_file_json))) = open_cache_folder(cache_file_name, true, save_also_as_json, &mut text_messages.warnings) {
-        let hashmap_to_save = hashmap.values().filter(|t| t.get_size() >= minimum_file_size).collect::<Vec<_>>();
+    let Some((cache_file, cache_file_json)) = get_cache_file_paths(cache_file_name) else {
+        debug!("Failed to save cache to file {cache_file_name} because cache folder is not configured");
+        return text_messages;
+    };
 
-        {
-            let writer = BufWriter::new(file_handler.expect("Cannot fail, because for saving, this always exists"));
-            let options = bincode::DefaultOptions::new().with_limit(MEMORY_LIMIT);
-            if let Err(e) = options.serialize_into(writer, &hashmap_to_save) {
+    let hashmap_to_save = hashmap.values().filter(|t| t.get_size() >= minimum_file_size).collect::<Vec<_>>();
+
+    // Write binary cache atomically via a sibling temporary file so interruption never leaves a truncated cache.
+    {
+        let temp_path = make_sibling_temp_path(&cache_file, Some("tmp"));
+        let mut temp_guard = TempFileGuard::new(temp_path.clone());
+        let file = match fs::File::create(&temp_path) {
+            Ok(f) => f,
+            Err(e) => {
                 text_messages
                     .warnings
-                    .push(flc!("core_failed_to_write_data_to_cache", file = cache_file.to_string_lossy(), reason = e.to_string()));
-                debug!("Failed to save cache to file \"{}\" - {e}", cache_file.to_string_lossy());
+                    .push(flc!("core_cannot_create_or_open_cache_file", file = cache_file.to_string_lossy(), reason = e.to_string()));
                 return text_messages;
             }
-            debug!("Saved cache to binary file \"{}\" with size {}", cache_file.to_string_lossy(), get_cache_size(&cache_file));
+        };
+        let mut writer = BufWriter::with_capacity(CACHE_IO_BUFFER_SIZE, file);
+        let options = bincode::DefaultOptions::new().with_limit(MEMORY_LIMIT);
+        if let Err(e) = options.serialize_into(&mut writer, &hashmap_to_save) {
+            text_messages
+                .warnings
+                .push(flc!("core_failed_to_write_data_to_cache", file = cache_file.to_string_lossy(), reason = e.to_string()));
+            debug!("Failed to save cache to file \"{}\" - {e}", cache_file.to_string_lossy());
+            return text_messages;
         }
-        if save_also_as_json && let Some(file_handler_json) = file_handler_json {
-            let writer = BufWriter::new(file_handler_json);
-            if let Err(e) = serde_json::to_writer(writer, &hashmap_to_save) {
-                text_messages
-                    .warnings
-                    .push(flc!("core_failed_to_write_data_to_cache", file = cache_file_json.to_string_lossy(), reason = e.to_string()));
-                debug!("Failed to save cache to file \"{}\" - {e}", cache_file_json.to_string_lossy());
-                return text_messages;
-            }
-            debug!(
-                "Saved cache to json file \"{}\" with size {}",
-                cache_file_json.to_string_lossy(),
-                get_cache_size(&cache_file_json)
-            );
+        if let Err(e) = writer.flush() {
+            text_messages
+                .warnings
+                .push(flc!("core_failed_to_write_data_to_cache", file = cache_file.to_string_lossy(), reason = e.to_string()));
+            return text_messages;
         }
-
-        text_messages.messages.push(flc!("core_properly_saved_cache_entries", count = hashmap.len()));
-        debug!("Properly saved to file {} cache entries.", hashmap.len());
-    } else {
-        debug!("Failed to save cache to file {cache_file_name} because not exists");
+        drop(writer);
+        if let Err(e) = atomic_replace_from_temp(&temp_path, &cache_file, false) {
+            text_messages
+                .warnings
+                .push(flc!("core_failed_to_write_data_to_cache", file = cache_file.to_string_lossy(), reason = e));
+            return text_messages;
+        }
+        temp_guard.disarm();
+        debug!("Saved cache to binary file \"{}\" with size {}", cache_file.to_string_lossy(), get_cache_size(&cache_file));
     }
+
+    if save_also_as_json {
+        let temp_json = make_sibling_temp_path(&cache_file_json, Some("tmp"));
+        let mut temp_guard = TempFileGuard::new(temp_json.clone());
+        let file_json = match fs::File::create(&temp_json) {
+            Ok(f) => f,
+            Err(e) => {
+                text_messages.warnings.push(flc!(
+                    "core_cannot_create_or_open_cache_file",
+                    file = cache_file_json.to_string_lossy(),
+                    reason = e.to_string()
+                ));
+                return text_messages;
+            }
+        };
+        let mut writer = BufWriter::with_capacity(CACHE_IO_BUFFER_SIZE, file_json);
+        if let Err(e) = serde_json::to_writer(&mut writer, &hashmap_to_save) {
+            text_messages
+                .warnings
+                .push(flc!("core_failed_to_write_data_to_cache", file = cache_file_json.to_string_lossy(), reason = e.to_string()));
+            debug!("Failed to save cache to file \"{}\" - {e}", cache_file_json.to_string_lossy());
+            return text_messages;
+        }
+        if let Err(e) = writer.flush() {
+            text_messages
+                .warnings
+                .push(flc!("core_failed_to_write_data_to_cache", file = cache_file_json.to_string_lossy(), reason = e.to_string()));
+            return text_messages;
+        }
+        drop(writer);
+        if let Err(e) = atomic_replace_from_temp(&temp_json, &cache_file_json, false) {
+            text_messages
+                .warnings
+                .push(flc!("core_failed_to_write_data_to_cache", file = cache_file_json.to_string_lossy(), reason = e));
+            return text_messages;
+        }
+        temp_guard.disarm();
+        debug!(
+            "Saved cache to json file \"{}\" with size {}",
+            cache_file_json.to_string_lossy(),
+            get_cache_size(&cache_file_json)
+        );
+    }
+
+    text_messages.messages.push(flc!("core_properly_saved_cache_entries", count = hashmap.len()));
+    debug!("Properly saved to file {} cache entries.", hashmap.len());
     text_messages
 }
 
@@ -99,7 +182,8 @@ pub(crate) fn extract_loaded_cache<T>(
     T: Clone,
 {
     for (name, file_entry) in files_to_check {
-        if let Some(cached_file_entry) = loaded_hash_map.get(&name) {
+        let lookup_key = cache_path_key_str(&name);
+        if let Some(cached_file_entry) = loaded_hash_map.get(&lookup_key) {
             records_already_cached.insert(name, cached_file_entry.clone());
         } else {
             non_cached_files_to_check.insert(name, file_entry);
@@ -112,14 +196,15 @@ pub fn load_cache_from_file_generalized_by_path<T>(cache_file_name: &str, delete
 where
     for<'a> T: Deserialize<'a> + ResultEntry + Sized + Send + Sync + Clone,
 {
+    let normalized_used: IndexMap<String, (u64, u64)> = used_files.iter().map(|(k, v)| (cache_path_key_str(k), (v.get_size(), v.get_modified_date()))).collect();
+
     let check_file = |file_entry: &T| {
-        let file_entry_path_str = file_entry.get_path().to_string_lossy();
-        let key: &str = file_entry_path_str.as_ref();
-        if let Some(used_file) = used_files.get(key) {
-            if file_entry.get_size() != used_file.get_size() {
+        let key = cache_path_key(file_entry.get_path());
+        if let Some(&(size, modified_date)) = normalized_used.get(&key) {
+            if file_entry.get_size() != size {
                 return false;
             }
-            if file_entry.get_modified_date() != used_file.get_modified_date() {
+            if file_entry.get_modified_date() != modified_date {
                 return false;
             }
         }
@@ -136,7 +221,7 @@ where
     let start_time = std::time::Instant::now();
     let map_loaded_entries: BTreeMap<String, T> = vec_loaded_entries
         .into_iter()
-        .map(|file_entry| (file_entry.get_path().to_string_lossy().into_owned(), file_entry))
+        .map(|file_entry| (cache_path_key(file_entry.get_path()), file_entry))
         .collect();
     debug!("Converted cache Vec<T>({number_of_entries} results) into BTreeMap<String, T> in {:?}", start_time.elapsed());
 
@@ -157,15 +242,14 @@ where
         .iter()
         .flat_map(|(size, vec)| {
             vec.iter()
-                .map(move |file_entry| (file_entry.get_path().to_string_lossy().into_owned(), (*size, file_entry.get_modified_date())))
+                .map(move |file_entry| (cache_path_key(file_entry.get_path()), (*size, file_entry.get_modified_date())))
         })
         .collect();
     debug!("Converted cache BtreeMap<u64, Vec<T>> into IndexMap<String, (u64, u64)>");
 
     let check_file = |file_entry: &T| {
-        let file_entry_path_str = file_entry.get_path().to_string_lossy();
-        let key: &str = file_entry_path_str.as_ref();
-        if let Some((size, modification_date)) = used_files.get(key) {
+        let key = cache_path_key(file_entry.get_path());
+        if let Some((size, modification_date)) = used_files.get(&key) {
             if file_entry.get_size() != *size {
                 return false;
             }
@@ -209,7 +293,7 @@ where
         let mut vec_loaded_entries: Vec<T>;
         if let Some(file_handler) = file_handler {
             cache_full_name = cache_file.clone();
-            let reader = BufReader::new(file_handler);
+            let reader = BufReader::with_capacity(CACHE_IO_BUFFER_SIZE, file_handler);
 
             let options = bincode::DefaultOptions::new().with_limit(MEMORY_LIMIT);
             vec_loaded_entries = match options.deserialize_from(reader) {
@@ -224,7 +308,10 @@ where
             };
         } else {
             cache_full_name = cache_file_json.clone();
-            let reader = BufReader::new(file_handler_json.expect("This cannot fail, because if file_handler is None, then this cannot be None"));
+            let reader = BufReader::with_capacity(
+                CACHE_IO_BUFFER_SIZE,
+                file_handler_json.expect("This cannot fail, because if file_handler is None, then this cannot be None"),
+            );
             vec_loaded_entries = match serde_json::from_reader(reader) {
                 Ok(t) => t,
                 Err(e) => {
@@ -310,12 +397,12 @@ where
 
     for (size, vec_file_entry) in items_to_check {
         if let Some(cached_vec_file_entry) = loaded_hash_map.get(&size) {
-            let mut cached_path_entries: IndexMap<&Path, K> = IndexMap::new();
+            let mut cached_path_entries: IndexMap<String, K> = IndexMap::with_capacity(cached_vec_file_entry.len());
             for file_entry in cached_vec_file_entry {
-                cached_path_entries.insert(file_entry.get_path(), file_entry.clone());
+                cached_path_entries.insert(cache_path_key(file_entry.get_path()), file_entry.clone());
             }
             for file_entry in vec_file_entry {
-                if let Some(cached_file_entry) = cached_path_entries.swap_remove(file_entry.get_path()) {
+                if let Some(cached_file_entry) = cached_path_entries.swap_remove(&cache_path_key(file_entry.get_path())) {
                     records_already_cached.entry(size).or_default().push(cached_file_entry);
                 } else {
                     non_cached_files_to_check.entry(size).or_default().push(file_entry);
@@ -385,10 +472,10 @@ where
     let mut all_results: BTreeMap<String, K> = Default::default();
 
     for (name, file_entry) in loaded_hash_map {
-        all_results.insert(name, file_entry);
+        all_results.insert(cache_path_key_str(&name), file_entry);
     }
     for file_entry in vec_file_entry.iter().cloned() {
-        all_results.insert(file_entry.get_path().to_string_lossy().to_string(), file_entry);
+        all_results.insert(cache_path_key(file_entry.get_path()), file_entry);
     }
 
     let messages = save_cache_to_file_generalized(cache_file_name, &all_results, common_data.get_save_also_as_json(), 0);

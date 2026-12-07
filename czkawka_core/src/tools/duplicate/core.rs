@@ -9,8 +9,9 @@ use fun_time::fun_time;
 use log::debug;
 use rayon::prelude::*;
 
-use crate::common::cache::{CACHE_DUPLICATE_PREHASH_VERSION, CACHE_DUPLICATE_VERSION, load_and_split_cache_generalized_by_size, save_cache_to_file_generalized};
+use crate::common::cache::{CACHE_DUPLICATE_PREHASH_VERSION, CACHE_DUPLICATE_VERSION, cache_path_key, load_and_split_cache_generalized_by_size, save_cache_to_file_generalized};
 use crate::common::dir_traversal::{DirTraversalBuilder, DirTraversalResult};
+use crate::common::hardware::run_with_io_schedule;
 use crate::common::model::{CheckingMethod, FileEntry, HashType, ToolType, WorkContinueStatus};
 use crate::common::progress_data::{CacheLoadPhase, DuplicateStage, ProgressData, ToolStage};
 use crate::common::progress_stop_handler::{check_if_stop_received, prepare_thread_handler_common};
@@ -33,6 +34,9 @@ impl DuplicateFinder {
             files_with_identical_size_names_referenced: Default::default(),
             files_with_identical_size_referenced: Default::default(),
             files_with_identical_hashes_referenced: Default::default(),
+            files_modified_by_key: Default::default(),
+            files_modified_by_key_referenced: Default::default(),
+            mismatch_diagnoses: Vec::new(),
             params,
         }
     }
@@ -333,7 +337,7 @@ impl DuplicateFinder {
             for (size, vec_file_entry) in loaded_hash_map {
                 if size >= self.get_params().minimal_prehash_cache_file_size {
                     for file_entry in vec_file_entry {
-                        save_cache_to_hashmap.insert(file_entry.path.to_string_lossy().to_string(), file_entry);
+                        save_cache_to_hashmap.insert(cache_path_key(&file_entry.path), file_entry);
                     }
                 }
             }
@@ -342,7 +346,7 @@ impl DuplicateFinder {
                 if size >= self.get_params().minimal_prehash_cache_file_size {
                     for vec_file_entry in hash_map.values() {
                         for file_entry in vec_file_entry {
-                            save_cache_to_hashmap.insert(file_entry.path.to_string_lossy().to_string(), file_entry.clone());
+                            save_cache_to_hashmap.insert(cache_path_key(&file_entry.path), file_entry.clone());
                         }
                     }
                 }
@@ -378,53 +382,41 @@ impl DuplicateFinder {
         if check_if_stop_received(stop_flag) {
             return WorkContinueStatus::Stop;
         }
+
+        // Flatten to file-level work items so large same-size buckets parallelize across cores instead of running on one thread.
+        let flat_non_cached: Vec<DuplicateEntry> = non_cached_files_to_check.into_values().flatten().collect();
+        let total_prehash_bytes: u64 = flat_non_cached.iter().map(|e| e.size.min(2 * PREHASHING_BUFFER_SIZE)).sum();
         let progress_handler = prepare_thread_handler_common(
             progress_sender,
             ToolStage::Duplicate(DuplicateStage::PreHashing),
-            non_cached_files_to_check.values().map(Vec::len).sum(),
-            non_cached_files_to_check
-                .iter()
-                .map(|(&size, items)| {
-                    let bytes_per_file = size.min(2 * PREHASHING_BUFFER_SIZE);
-                    items.len() as u64 * bytes_per_file
-                })
-                .sum::<u64>(),
+            flat_non_cached.len(),
+            total_prehash_bytes,
         );
 
-        // Convert to vector to be able to use with_max_len method from rayon
-        let non_cached_files_to_check: Vec<(u64, Vec<DuplicateEntry>)> = non_cached_files_to_check.into_iter().collect();
-
-        debug!("Starting calculating prehash");
-        #[expect(clippy::type_complexity)]
-        let pre_hash_results: Vec<(u64, BTreeMap<String, Vec<DuplicateEntry>>, Vec<String>)> = non_cached_files_to_check
-            .into_par_iter()
-            .with_max_len(3) // Vectors and BTreeMaps for really big inputs, leave some jobs to 0 thread, to avoid that I minimized max tasks for each thread to 3, which improved performance
-            .map(|(size, vec_file_entry)| {
-                let mut hashmap_with_hash: BTreeMap<String, Vec<DuplicateEntry>> = Default::default();
-                let mut errors: Vec<String> = Vec::new();
-
-                THREAD_BUFFER.with_borrow_mut(|buffer| {
-                    for mut file_entry in vec_file_entry {
-                        if check_if_stop_received(stop_flag) {
-                            return None;
-                        }
-                        match hash_calculation_limit(buffer, &file_entry, check_type, PREHASHING_BUFFER_SIZE, progress_handler.size_counter()) {
-                            Ok(hash_string) => {
-                                file_entry.hash = hash_string.clone();
-                                hashmap_with_hash.entry(hash_string).or_default().push(file_entry);
-                            }
-                            Err(s) => errors.push(s),
-                        }
-                        progress_handler.increase_items(1);
+        let scan_roots = self.common_data.directories.included_directories.clone();
+        debug!("Starting calculating prehash for {} files", flat_non_cached.len());
+        let pre_hash_results: Vec<Result<DuplicateEntry, String>> = run_with_io_schedule(&scan_roots, || {
+            flat_non_cached
+                .into_par_iter()
+                .with_max_len(8)
+                .map(|mut file_entry| {
+                    if check_if_stop_received(stop_flag) {
+                        return None;
                     }
-
-                    Some(())
-                })?;
-
-                Some((size, hashmap_with_hash, errors))
-            })
-            .while_some()
-            .collect();
+                    let res =
+                        THREAD_BUFFER.with_borrow_mut(|buffer| hash_calculation_limit(buffer, &file_entry, check_type, PREHASHING_BUFFER_SIZE, progress_handler.size_counter()));
+                    progress_handler.increase_items(1);
+                    match res {
+                        Ok(hash_string) => {
+                            file_entry.hash = hash_string;
+                            Some(Ok(file_entry))
+                        }
+                        Err(s) => Some(Err(s)),
+                    }
+                })
+                .while_some()
+                .collect()
+        });
 
         debug!("Completed calculating prehash");
 
@@ -437,19 +429,18 @@ impl DuplicateFinder {
         // then only pass groups with >1 file to full hashing.  Merging is required so that
         // a cached file and a freshly-computed file sharing the same prehash are recognised
         // as a collision even when neither set alone has more than one entry for that hash.
-        // pre_hash_results is consumed here so entries are moved, not cloned.
         let mut combined: BTreeMap<u64, BTreeMap<String, Vec<DuplicateEntry>>> = BTreeMap::new();
         for (size, vec_file_entry) in records_already_cached {
             for file_entry in vec_file_entry {
                 combined.entry(size).or_default().entry(file_entry.hash.clone()).or_default().push(file_entry);
             }
         }
-        for (size, hash_map, errors) in pre_hash_results {
-            if !errors.is_empty() {
-                self.common_data.text_messages.warnings.extend(errors);
-            }
-            for (hash, vec_file_entry) in hash_map {
-                combined.entry(size).or_default().entry(hash).or_default().extend(vec_file_entry);
+        for res in pre_hash_results {
+            match res {
+                Ok(file_entry) => {
+                    combined.entry(file_entry.size).or_default().entry(file_entry.hash.clone()).or_default().push(file_entry);
+                }
+                Err(err) => self.common_data.text_messages.warnings.push(err),
             }
         }
 
@@ -489,41 +480,30 @@ impl DuplicateFinder {
     fn full_hashing_save_cache_at_exit(
         &mut self,
         records_already_cached: BTreeMap<u64, Vec<DuplicateEntry>>,
-        full_hash_results: &mut Vec<(u64, BTreeMap<String, Vec<DuplicateEntry>>, Vec<String>)>,
+        full_hash_results: &mut BTreeMap<u64, BTreeMap<String, Vec<DuplicateEntry>>>,
         loaded_hash_map: BTreeMap<u64, Vec<DuplicateEntry>>,
     ) {
         if !self.common_data.use_cache {
             return;
         }
-        'main: for (size, vec_file_entry) in records_already_cached {
-            // Check if size already exists, if exists we must to change it outside because cannot have mut and non mut reference to full_hash_results
-            for (full_size, full_hashmap, _errors) in &mut (*full_hash_results) {
-                if size == *full_size {
-                    for file_entry in vec_file_entry {
-                        full_hashmap.entry(file_entry.hash.clone()).or_default().push(file_entry);
-                    }
-                    continue 'main;
-                }
-            }
-            // Size doesn't exists add results to files
-            let mut temp_hashmap: BTreeMap<String, Vec<DuplicateEntry>> = Default::default();
+        for (size, vec_file_entry) in records_already_cached {
+            let size_bucket = full_hash_results.entry(size).or_default();
             for file_entry in vec_file_entry {
-                temp_hashmap.entry(file_entry.hash.clone()).or_default().push(file_entry);
+                size_bucket.entry(file_entry.hash.clone()).or_default().push(file_entry);
             }
-            full_hash_results.push((size, temp_hashmap, Vec::new()));
         }
 
         // Must save all results to file, old loaded from file with all currently counted results
         let mut all_results: BTreeMap<String, DuplicateEntry> = Default::default();
         for (_size, vec_file_entry) in loaded_hash_map {
             for file_entry in vec_file_entry {
-                all_results.insert(file_entry.path.to_string_lossy().to_string(), file_entry);
+                all_results.insert(cache_path_key(&file_entry.path), file_entry);
             }
         }
-        for (_size, hashmap, _errors) in full_hash_results {
+        for hashmap in full_hash_results.values() {
             for vec_file_entry in hashmap.values() {
                 for file_entry in vec_file_entry {
-                    all_results.insert(file_entry.path.to_string_lossy().to_string(), file_entry.clone());
+                    all_results.insert(cache_path_key(&file_entry.path), file_entry.clone());
                 }
             }
         }
@@ -548,73 +528,89 @@ impl DuplicateFinder {
             return WorkContinueStatus::Continue;
         }
 
-        let progress_handler = prepare_thread_handler_common(progress_sender, ToolStage::Duplicate(DuplicateStage::LoadingHashCache(CacheLoadPhase::Loading)), 0, 0);
-
-        let (loaded_hash_map, records_already_cached, non_cached_files_to_check) = self.full_hashing_load_cache_at_start(pre_checked_map);
-
-        progress_handler.join_thread();
-        if check_if_stop_received(stop_flag) {
-            return WorkContinueStatus::Stop;
+        // Files <= 2 * PREHASHING_BUFFER_SIZE were already hashed in full during prehashing;
+        // reuse those hashes directly instead of opening and reading every small file twice.
+        let mut remaining_to_full_hash: BTreeMap<u64, Vec<DuplicateEntry>> = BTreeMap::new();
+        let mut prehashed_small_files: BTreeMap<u64, BTreeMap<String, Vec<DuplicateEntry>>> = BTreeMap::new();
+        for (size, entries) in pre_checked_map {
+            if size <= 2 * PREHASHING_BUFFER_SIZE && entries.iter().all(|e| !e.hash.is_empty()) {
+                let bucket = prehashed_small_files.entry(size).or_default();
+                for entry in entries {
+                    bucket.entry(entry.hash.clone()).or_default().push(entry);
+                }
+            } else {
+                remaining_to_full_hash.insert(size, entries);
+            }
         }
 
-        let progress_handler = prepare_thread_handler_common(
-            progress_sender,
-            ToolStage::Duplicate(DuplicateStage::FullHashing),
-            non_cached_files_to_check.values().map(Vec::len).sum(),
-            non_cached_files_to_check.iter().map(|(size, items)| (*size) * items.len() as u64).sum::<u64>(),
-        );
+        let mut full_hash_results: BTreeMap<u64, BTreeMap<String, Vec<DuplicateEntry>>> = prehashed_small_files;
 
-        let non_cached_files_to_check: Vec<(u64, Vec<DuplicateEntry>)> = non_cached_files_to_check.into_iter().collect();
+        if !remaining_to_full_hash.is_empty() {
+            let progress_handler = prepare_thread_handler_common(progress_sender, ToolStage::Duplicate(DuplicateStage::LoadingHashCache(CacheLoadPhase::Loading)), 0, 0);
 
-        let check_type = self.get_params().hash_type;
-        debug!(
-            "Starting full hashing of {} files",
-            non_cached_files_to_check.iter().map(|(_size, v)| v.len() as u64).sum::<u64>()
-        );
-        let mut full_hash_results: Vec<(u64, BTreeMap<String, Vec<DuplicateEntry>>, Vec<String>)> = non_cached_files_to_check
-            .into_par_iter()
-            .with_max_len(3)
-            .map(|(size, vec_file_entry)| {
-                let mut hashmap_with_hash: BTreeMap<String, Vec<DuplicateEntry>> = Default::default();
-                let mut errors: Vec<String> = Vec::new();
+            let (loaded_hash_map, records_already_cached, non_cached_files_to_check) = self.full_hashing_load_cache_at_start(remaining_to_full_hash);
 
-                THREAD_BUFFER.with_borrow_mut(|buffer| {
-                    for mut file_entry in vec_file_entry {
+            progress_handler.join_thread();
+            if check_if_stop_received(stop_flag) {
+                return WorkContinueStatus::Stop;
+            }
+
+            let flat_non_cached: Vec<DuplicateEntry> = non_cached_files_to_check.into_values().flatten().collect();
+            let total_bytes: u64 = flat_non_cached.iter().map(|e| e.size).sum();
+            let progress_handler = prepare_thread_handler_common(progress_sender, ToolStage::Duplicate(DuplicateStage::FullHashing), flat_non_cached.len(), total_bytes);
+
+            let check_type = self.get_params().hash_type;
+            let scan_roots = self.common_data.directories.included_directories.clone();
+            debug!("Starting full hashing of {} files", flat_non_cached.len());
+            let hashed_entries: Vec<Result<DuplicateEntry, String>> = run_with_io_schedule(&scan_roots, || {
+                flat_non_cached
+                    .into_par_iter()
+                    .with_max_len(4)
+                    .map(|mut file_entry| {
                         if check_if_stop_received(stop_flag) {
                             return None;
                         }
 
-                        match hash_calculation(buffer, &file_entry, check_type, progress_handler.size_counter(), stop_flag) {
-                            Ok(hash_string) => {
-                                let hash_string = hash_string?;
-                                file_entry.hash = hash_string.clone();
-                                hashmap_with_hash.entry(hash_string).or_default().push(file_entry);
-                            }
-                            Err(s) => errors.push(s),
-                        }
+                        let res = THREAD_BUFFER.with_borrow_mut(|buffer| hash_calculation(buffer, &file_entry, check_type, progress_handler.size_counter(), stop_flag));
                         progress_handler.increase_items(1);
+                        match res {
+                            Ok(Some(hash_string)) => {
+                                file_entry.hash = hash_string;
+                                Some(Ok(file_entry))
+                            }
+                            Ok(None) => None,
+                            Err(s) => Some(Err(s)),
+                        }
+                    })
+                    .while_some()
+                    .collect()
+            });
+            debug!("Finished full hashing");
+
+            // Even if clicked stop, save items to cache and show results
+            progress_handler.join_thread();
+
+            for res in hashed_entries {
+                match res {
+                    Ok(file_entry) => {
+                        full_hash_results
+                            .entry(file_entry.size)
+                            .or_default()
+                            .entry(file_entry.hash.clone())
+                            .or_default()
+                            .push(file_entry);
                     }
-                    Some(())
-                })?;
+                    Err(err) => self.common_data.text_messages.warnings.push(err),
+                }
+            }
 
-                Some((size, hashmap_with_hash, errors))
-            })
-            .while_some()
-            .collect();
-        debug!("Finished full hashing");
+            let progress_handler = prepare_thread_handler_common(progress_sender, ToolStage::Duplicate(DuplicateStage::SavingHashCache), 0, 0);
+            self.full_hashing_save_cache_at_exit(records_already_cached, &mut full_hash_results, loaded_hash_map);
+            progress_handler.join_thread();
+        }
 
-        // Even if clicked stop, save items to cache and show results
-
-        progress_handler.join_thread();
-        let progress_handler = prepare_thread_handler_common(progress_sender, ToolStage::Duplicate(DuplicateStage::SavingHashCache), 0, 0);
-
-        self.full_hashing_save_cache_at_exit(records_already_cached, &mut full_hash_results, loaded_hash_map);
-
-        progress_handler.join_thread();
-
-        for (size, hash_map, mut errors) in full_hash_results {
-            self.common_data.text_messages.warnings.append(&mut errors);
-            for (_hash, vec_file_entry) in hash_map {
+        for (size, hash_map) in full_hash_results {
+            for vec_file_entry in hash_map.into_values() {
                 if vec_file_entry.len() > 1 {
                     self.files_with_identical_hashes.entry(size).or_default().push(vec_file_entry);
                 }

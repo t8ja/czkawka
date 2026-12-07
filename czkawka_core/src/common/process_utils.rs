@@ -142,3 +142,78 @@ pub fn run_command_interruptible(mut command: Command, stop_flag: &Arc<AtomicBoo
         stderr: String::from_utf8_lossy(&stderr).to_string(),
     }))
 }
+
+/// Like [`run_command_interruptible`], but passes the child's raw binary `stdout` pipe to
+/// `consume_stdout` on a worker thread so large binary streams (e.g. decoded PCM) can be
+/// processed in constant memory without buffering the entire output in RAM.
+pub fn run_command_interruptible_streaming<R, F>(
+    mut command: Command,
+    stop_flag: &Arc<AtomicBool>,
+    consume_stdout: F,
+) -> Option<Result<(std::process::ExitStatus, R, String), String>>
+where
+    R: Send + 'static,
+    F: FnOnce(std::process::ChildStdout) -> R + Send + 'static,
+{
+    if stop_flag.load(Ordering::Relaxed) {
+        return None;
+    }
+
+    disable_windows_console_window(&mut command);
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = match command.spawn() {
+        Ok(c) => c,
+        Err(e) => return Some(Err(flc!("core_failed_to_spawn_command", reason = e.to_string()))),
+    };
+
+    let Some(stdout) = child.stdout.take() else {
+        error!("Failed to take stdout from child process");
+        return Some(Err("Failed to take stdout from child process".to_string()));
+    };
+    let Some(mut stderr) = child.stderr.take() else {
+        error!("Failed to take stderr from child process");
+        return Some(Err("Failed to take stderr from child process".to_string()));
+    };
+
+    let out_handle = thread::spawn(move || consume_stdout(stdout));
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::copy(&mut stderr, &mut buf);
+        buf
+    });
+
+    let _watch = LongOperationWatcher::watch(&format!("command {command:?}"), &child.id().to_string());
+
+    loop {
+        if stop_flag.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            return None;
+        }
+
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Err(e) => return Some(Err(flc!("core_failed_to_check_process_status", reason = e.to_string()))),
+        }
+    }
+
+    let status = match child.wait() {
+        Ok(s) => s,
+        Err(e) => return Some(Err(flc!("core_failed_to_wait_for_process", reason = e.to_string()))),
+    };
+
+    let Ok(out_result) = out_handle.join() else {
+        return Some(Err("stdout reader thread panicked".to_string()));
+    };
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+
+    if stop_flag.load(Ordering::Relaxed) {
+        return None;
+    }
+
+    Some(Ok((status, out_result, String::from_utf8_lossy(&stderr_bytes).to_string())))
+}

@@ -10,7 +10,7 @@ use indexmap::IndexSet;
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::prelude::*;
 use lofty::read_from;
-use log::{debug, error};
+use log::{debug, error, warn};
 use rayon::prelude::*;
 use rusty_chromaprint::{Configuration, match_fingerprints};
 
@@ -18,6 +18,7 @@ use crate::common::audio_fingerprint::calc_fingerprint_and_duration;
 use crate::common::cache::{CACHE_VERSION, load_and_split_cache_generalized_by_path, save_and_connect_cache_generalized_by_path};
 use crate::common::create_crash_message;
 use crate::common::dir_traversal::{DirTraversalBuilder, DirTraversalResult};
+use crate::common::hardware::run_with_io_schedule;
 use crate::common::model::{CheckingMethod, ToolType, WorkContinueStatus};
 use crate::common::progress_data::{CacheLoadPhase, ProgressData, SameMusicMode, SameMusicStage, ToolStage};
 use crate::common::progress_stop_handler::{check_if_stop_received, prepare_thread_handler_common};
@@ -125,33 +126,45 @@ impl SameMusic {
         );
         let configuration = &self.hash_preset_config;
 
+        let scan_roots = self.common_data.directories.included_directories.clone();
         let non_cached_files_to_check = non_cached_files_to_check.into_iter().collect::<Vec<_>>();
 
         debug!("calculate_fingerprint - starting fingerprinting");
-        let mut vec_file_entry = non_cached_files_to_check
-            .into_par_iter()
-            .with_max_len(2)
-            .map(|(path, mut music_entry)| {
-                if check_if_stop_received(stop_flag) {
-                    return None;
-                }
-
-                let res = calc_fingerprint_and_duration(path, configuration, stop_flag);
-                progress_handler.increase_size(music_entry.size);
-                progress_handler.increase_items(1);
-
-                match res {
-                    Err(_) => Some(None), // processing error, skip this entry
-                    Ok(None) => None,     // stop flag was set
-                    Ok(Some((fingerprint, _duration))) => {
-                        music_entry.fingerprint = fingerprint;
-                        Some(Some(music_entry))
+        let fingerprint_results: Vec<Result<MusicEntry, String>> = run_with_io_schedule(&scan_roots, || {
+            non_cached_files_to_check
+                .into_par_iter()
+                .with_max_len(2)
+                .map(|(path, mut music_entry)| {
+                    if check_if_stop_received(stop_flag) {
+                        return None;
                     }
-                }
-            })
-            .while_some()
-            .flatten()
-            .collect::<Vec<_>>();
+
+                    let res = calc_fingerprint_and_duration(&path, configuration, stop_flag);
+                    progress_handler.increase_size(music_entry.size);
+                    progress_handler.increase_items(1);
+
+                    match res {
+                        Err(e) => {
+                            warn!("Can't calculate audio fingerprint for \"{path}\": {e}");
+                            Some(Err(flc!("core_audio_fingerprint_failed", file = path, reason = e)))
+                        }
+                        Ok(None) => None, // stop flag was set
+                        Ok(Some((fingerprint, _duration))) => {
+                            music_entry.fingerprint = fingerprint;
+                            Some(Ok(music_entry))
+                        }
+                    }
+                })
+                .while_some()
+                .collect()
+        });
+        let mut vec_file_entry = Vec::with_capacity(fingerprint_results.len());
+        for res in fingerprint_results {
+            match res {
+                Ok(entry) => vec_file_entry.push(entry),
+                Err(warning) => self.common_data.text_messages.warnings.push(warning),
+            }
+        }
         debug!("calculate_fingerprint - ended fingerprinting");
 
         progress_handler.join_thread();
@@ -321,8 +334,9 @@ impl SameMusic {
     }
 
     fn split_fingerprints_to_check(&mut self) -> Vec<GroupedFilesToCheck> {
+        let valid_entries: Vec<MusicEntry> = mem::take(&mut self.music_entries).into_iter().filter(|e| !e.fingerprint.is_empty()).collect();
         if self.params.compare_fingerprints_only_with_similar_titles {
-            let entries_grouped_by_title: BTreeMap<String, Vec<MusicEntry>> = Self::get_entries_grouped_by_title(mem::take(&mut self.music_entries));
+            let entries_grouped_by_title: BTreeMap<String, Vec<MusicEntry>> = Self::get_entries_grouped_by_title(valid_entries);
 
             entries_grouped_by_title
                 .into_values()
@@ -344,8 +358,7 @@ impl SameMusic {
                 })
                 .collect()
         } else {
-            let entries = mem::take(&mut self.music_entries);
-            let (base_files, files_to_compare) = self.split_fingerprints_to_base_and_files_to_compare(entries);
+            let (base_files, files_to_compare) = self.split_fingerprints_to_base_and_files_to_compare(valid_entries);
 
             vec![GroupedFilesToCheck { base_files, files_to_compare }]
         }
@@ -365,6 +378,8 @@ impl SameMusic {
         let maximum_difference = self.params.maximum_difference;
 
         let mut duplicated_music_entries = Vec::new();
+        // Precompute path strings once instead of allocating O(n^2) owned Strings inside the parallel loop.
+        let compare_path_strings: Vec<String> = files_to_compare.iter().map(|e| e.path.to_string_lossy().to_string()).collect();
 
         for f_entry in base_files {
             items_counter.fetch_add(1, Ordering::Relaxed);
@@ -379,9 +394,9 @@ impl SameMusic {
 
             let (mut collected_similar_items, errors): (Vec<_>, Vec<_>) = files_to_compare
                 .par_iter()
-                .map(|e_entry| {
-                    let e_string = e_entry.path.to_string_lossy().to_string();
-                    if used_paths.contains(&e_string) || e_string == f_string {
+                .zip(compare_path_strings.par_iter())
+                .map(|(e_entry, e_string)| {
+                    if used_paths.contains(e_string) || *e_string == f_string {
                         return None;
                     }
                     let mut segments = match match_fingerprints(&f_entry.fingerprint, &e_entry.fingerprint, configuration) {
@@ -389,7 +404,7 @@ impl SameMusic {
                         Err(e) => return Some(Err(flc!("core_error_comparing_fingerprints", reason = e.to_string()))),
                     };
                     segments.retain(|s| s.duration(configuration) > minimum_segment_duration && s.score < maximum_difference);
-                    if segments.is_empty() { None } else { Some(Ok((e_string, e_entry))) }
+                    if segments.is_empty() { None } else { Some(Ok((e_string.clone(), e_entry))) }
                 })
                 .flatten()
                 .partition_map(|res| match res {

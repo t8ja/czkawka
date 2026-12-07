@@ -141,6 +141,12 @@ impl StringComboBoxItems {
             ("size", CheckingMethod::Size, DisplaySpec::Translatable("option_check_method_size")),
             ("name", CheckingMethod::Name, DisplaySpec::Translatable("option_check_method_name")),
             ("size_and_name", CheckingMethod::SizeName, DisplaySpec::Translatable("option_check_method_size_and_name")),
+            ("modified", CheckingMethod::NameTimestampDiffHash, DisplaySpec::Translatable("option_check_method_modified")),
+            (
+                "relpath_modified",
+                CheckingMethod::RelativePathDiffHash,
+                DisplaySpec::Translatable("option_check_method_relpath_modified"),
+            ),
         ]);
 
         let video_optimizer_crop_type = Self::convert_to_combobox_items_i18n(&[

@@ -1,7 +1,10 @@
 pub mod core;
+pub mod mismatch;
 #[cfg(test)]
 mod tests;
 pub mod traits;
+
+pub use mismatch::{FileDiagnosis, FileHealthStatus, MismatchGroupReport, MismatchRepairReport, MismatchVerdict};
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -77,6 +80,9 @@ pub struct Info {
     pub number_of_duplicated_files_by_name: usize,
     pub number_of_groups_by_size_name: usize,
     pub number_of_duplicated_files_by_size_name: usize,
+    pub number_of_groups_modified: usize,
+    pub number_of_files_modified: usize,
+    pub number_of_repaired_files: usize,
     pub lost_space_by_size: u64,
     pub lost_space_by_hash: u64,
     pub scanning_time: Duration,
@@ -131,6 +137,12 @@ pub struct DuplicateFinder {
     files_with_identical_size_referenced: BTreeMap<u64, (DuplicateEntry, Vec<DuplicateEntry>)>,
     // File Size, next grouped by file size, next grouped by hash
     files_with_identical_hashes_referenced: BTreeMap<u64, Vec<(DuplicateEntry, Vec<DuplicateEntry>)>>,
+    // Key (name+mtime or relative path), files with differing hashes
+    files_modified_by_key: BTreeMap<String, Vec<DuplicateEntry>>,
+    // Key, (reference entry, differing non-reference entries)
+    files_modified_by_key_referenced: BTreeMap<String, (DuplicateEntry, Vec<DuplicateEntry>)>,
+    // Optional integrity diagnoses for hash-mismatched groups
+    mismatch_diagnoses: Vec<MismatchGroupReport>,
     params: DuplicateFinderParameters,
 }
 
@@ -216,6 +228,18 @@ impl DuplicateFinder {
 
     pub fn get_files_with_identical_size_names_referenced(&self) -> &BTreeMap<(u64, String), (DuplicateEntry, Vec<DuplicateEntry>)> {
         &self.files_with_identical_size_names_referenced
+    }
+
+    pub const fn get_files_modified(&self) -> &BTreeMap<String, Vec<DuplicateEntry>> {
+        &self.files_modified_by_key
+    }
+
+    pub const fn get_files_modified_referenced(&self) -> &BTreeMap<String, (DuplicateEntry, Vec<DuplicateEntry>)> {
+        &self.files_modified_by_key_referenced
+    }
+
+    pub fn get_mismatch_diagnoses(&self) -> &[MismatchGroupReport] {
+        &self.mismatch_diagnoses
     }
 }
 

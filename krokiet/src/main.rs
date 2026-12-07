@@ -23,6 +23,7 @@ use file_actions::connect_hardlink::connect_hardlink;
 use file_actions::connect_move::connect_move;
 use file_actions::connect_optimize_video::connect_optimize_video;
 use file_actions::connect_rename::connect_rename;
+use file_actions::connect_repair_broken::connect_repair_broken;
 use file_actions::connect_symlink::connect_symlink;
 use log::{error, info};
 use slint::{Timer, TimerMode, VecModel};
@@ -219,6 +220,7 @@ fn main() {
     connect_rename(&app, progress_sender.clone(), stop_flag.clone());
     connect_optimize_video(&app, progress_sender.clone(), stop_flag.clone());
     connect_clean(&app, progress_sender.clone(), stop_flag.clone());
+    connect_repair_broken(&app, progress_sender.clone(), stop_flag.clone());
     connect_hardlink(&app, progress_sender.clone(), stop_flag.clone());
     connect_symlink(&app, progress_sender, stop_flag);
     connect_save(&app, Arc::clone(&shared_models));

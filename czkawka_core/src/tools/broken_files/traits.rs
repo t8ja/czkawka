@@ -7,16 +7,18 @@ use crossbeam_channel::Sender;
 use fun_time::fun_time;
 
 use crate::common::consts::{
-    AUDIO_FILES_CONTENT_EXTENSIONS, BZ2_FILES_EXTENSIONS, FONT_FILES_EXTENSIONS, GZ_FILES_EXTENSIONS, IMAGE_RS_BROKEN_FILES_EXTENSIONS, JSON_FILES_EXTENSIONS,
-    PDF_FILES_EXTENSIONS, SEVENZ_FILES_EXTENSIONS, SVG_FILES_EXTENSIONS, TAR_FILES_EXTENSIONS, TOML_FILES_EXTENSIONS, VIDEO_FILES_EXTENSIONS, XML_FILES_EXTENSIONS,
-    XZ_FILES_EXTENSIONS, YAML_FILES_EXTENSIONS, ZIP_FILES_EXTENSIONS, ZST_FILES_EXTENSIONS,
+    AUDIO_FILES_CONTENT_EXTENSIONS, AUDIO_FILES_FFMPEG_EXTRA_EXTENSIONS, BZ2_FILES_EXTENSIONS, FONT_FILES_EXTENSIONS, GZ_FILES_EXTENSIONS, IMAGE_RS_BROKEN_FILES_EXTENSIONS,
+    JSON_FILES_EXTENSIONS, PDF_FILES_EXTENSIONS, PDN_FILES_EXTENSIONS, SEVENZ_FILES_EXTENSIONS, SVG_FILES_EXTENSIONS, TAR_FILES_EXTENSIONS, TOML_FILES_EXTENSIONS,
+    VIDEO_FILES_EXTENSIONS, XML_FILES_EXTENSIONS, XZ_FILES_EXTENSIONS, YAML_FILES_EXTENSIONS, ZIP_FILES_EXTENSIONS, ZST_FILES_EXTENSIONS,
 };
-use crate::common::ffmpeg_utils::ensure_ffmpeg_programs_available;
+use crate::common::ffmpeg_utils::{ensure_ffmpeg_programs_available, is_ffmpeg_available};
 use crate::common::model::WorkContinueStatus;
-use crate::common::progress_data::ProgressData;
+use crate::common::progress_data::{ProgressData, ToolStage};
+use crate::common::progress_stop_handler::{check_if_stop_received, prepare_thread_handler_common};
 use crate::common::tool_data::{CommonData, CommonToolData, DeleteItemType, DeleteMethod};
-use crate::common::traits::{AllTraits, DebugPrint, DeletingItems, PrintResults, Search};
+use crate::common::traits::{AllTraits, DebugPrint, DeletingItems, FixingItems, PrintResults, Search};
 use crate::flc;
+use crate::tools::broken_files::repair::{BrokenFilesFixParams, ReferenceTwinIndex, repair_single_broken_file};
 use crate::tools::broken_files::{BrokenFiles, BrokenFilesParameters, CheckedTypes, Info};
 
 impl AllTraits for BrokenFiles {}
@@ -42,6 +44,14 @@ impl Search for BrokenFiles {
                 .filter(|(checked_type, _)| self.get_params().checked_types.contains(*checked_type))
                 .flat_map(|(_, exts)| exts.iter().copied())
                 .collect();
+
+            if self.get_params().checked_types.contains(CheckedTypes::IMAGE) {
+                extensions.extend_from_slice(PDN_FILES_EXTENSIONS);
+            }
+
+            if self.get_params().checked_types.contains(CheckedTypes::AUDIO) && is_ffmpeg_available() {
+                extensions.extend_from_slice(AUDIO_FILES_FFMPEG_EXTRA_EXTENSIONS);
+            }
 
             // Archive covers all supported compression/archive formats
             if self.get_params().checked_types.contains(CheckedTypes::ARCHIVE) {
@@ -99,6 +109,76 @@ impl Search for BrokenFiles {
     }
 }
 
+impl FixingItems for BrokenFiles {
+    type FixParams = BrokenFilesFixParams;
+
+    #[fun_time(message = "fix_broken_files", level = "info")]
+    fn fix_items(&mut self, stop_flag: &Arc<AtomicBool>, progress_sender: Option<&Sender<ProgressData>>, fix_params: Self::FixParams) {
+        if self.broken_files.is_empty() {
+            return;
+        }
+
+        let twin_index = (!fix_params.reference_dirs.is_empty()).then(|| ReferenceTwinIndex::build(&fix_params.reference_dirs));
+        let scan_roots = self.common_data.directories.included_directories.clone();
+        let checked_types = self.params.checked_types;
+        let dry_run = fix_params.dry_run || self.common_data.dry_run;
+        let total_bytes: u64 = self.broken_files.iter().map(|e| e.size).sum();
+
+        let progress_handler = prepare_thread_handler_common(progress_sender, ToolStage::RepairingFiles, self.broken_files.len(), total_bytes);
+
+        let mut remaining_broken = Vec::with_capacity(self.broken_files.len());
+        let mut repaired_count = 0usize;
+
+        for entry in std::mem::take(&mut self.broken_files) {
+            if check_if_stop_received(stop_flag) {
+                remaining_broken.push(entry);
+                continue;
+            }
+
+            let entry_size = entry.size;
+            match repair_single_broken_file(
+                &entry.path,
+                &scan_roots,
+                twin_index.as_ref(),
+                checked_types,
+                fix_params.allow_standalone_repair,
+                fix_params.create_backup,
+                dry_run,
+                stop_flag,
+            ) {
+                Ok(summary) => {
+                    repaired_count += 1;
+                    let prefix = if dry_run { "Dry-run" } else { "Repaired" };
+                    self.common_data
+                        .text_messages
+                        .messages
+                        .push(format!("{prefix} \"{}\": {}", summary.target.to_string_lossy(), summary.details));
+                    if dry_run {
+                        remaining_broken.push(entry);
+                    }
+                }
+                Err(reason) => {
+                    self.common_data
+                        .text_messages
+                        .warnings
+                        .push(format!("Could not repair \"{}\": {reason}", entry.path.to_string_lossy()));
+                    remaining_broken.push(entry);
+                }
+            }
+
+            progress_handler.increase_items(1);
+            progress_handler.increase_size(entry_size);
+        }
+
+        progress_handler.join_thread();
+        self.broken_files = remaining_broken;
+        self.information.number_of_broken_files = self.broken_files.len();
+        if !dry_run {
+            self.information.number_of_repaired_files += repaired_count;
+        }
+    }
+}
+
 impl DebugPrint for BrokenFiles {
     fn debug_print(&self) {
         if !cfg!(debug_assertions) || cfg!(test) {
@@ -119,6 +199,10 @@ impl PrintResults for BrokenFiles {
             }
         } else {
             write!(writer, "Not found any broken files.")?;
+        }
+
+        if self.information.number_of_repaired_files > 0 {
+            writeln!(writer, "\nRepaired {} broken file(s).", self.information.number_of_repaired_files)?;
         }
 
         Ok(())

@@ -428,6 +428,18 @@ export component MainWindow inherits Window {
         }
     }
 
+    repair_broken_popup_window := PopupActionConfirm {
+        height: root.height;
+        width: root.width;
+        x: 0.0; y: 0.0;
+        title_text: Translations.repair_broken_text;
+        confirmation_text: Translations.repair_broken_confirmation_text;
+
+        action_confirmed => {
+            Callabler.repair_broken_items();
+        }
+    }
+
     if GuiState.compare_visible: ImageCompareOverlay {
         x: 0;
         y: 0;
@@ -509,6 +521,8 @@ export component MainWindow inherits Window {
             trash_popup_window.show_popup();
         } else if (request == PopupRequest.CleanExif) {
             clean_popup_window.show_popup();
+        } else if (request == PopupRequest.RepairBroken) {
+            repair_broken_popup_window.show_popup();
         } else if (request == PopupRequest.OptimizeVideo) {
             if (data == "crop") {
                 crop_video_popup_window.show_popup();

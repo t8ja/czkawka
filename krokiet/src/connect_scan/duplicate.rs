@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::thread;
 
 use czkawka_core::common::consts::DEFAULT_THREAD_SIZE;
@@ -6,7 +7,7 @@ use czkawka_core::common::tool_data::CommonData;
 use czkawka_core::common::traits::{ResultEntry, Search};
 use czkawka_core::common::{format_time, split_path, split_path_compare};
 use czkawka_core::tools::duplicate;
-use czkawka_core::tools::duplicate::{DuplicateEntry, DuplicateFinder, DuplicateFinderParameters};
+use czkawka_core::tools::duplicate::{DuplicateEntry, DuplicateFinder, DuplicateFinderParameters, FileHealthStatus, MismatchGroupReport, MismatchVerdict};
 use humansize::{BINARY, format_size};
 use rayon::prelude::*;
 use slint::{ComponentHandle, SharedString, Weak};
@@ -16,6 +17,31 @@ use crate::connect_scan::{
     MessagesData, PlainRow, RowContent, ScanData, get_dt_timestamp_string, get_text_messages, grouped_rows, reset_selection_at_end, rows_into_model, set_common_settings,
 };
 use crate::{ActiveTab, GuiState, MainWindow, flk};
+
+fn format_mismatch_diagnoses_summary(reports: &[MismatchGroupReport]) -> String {
+    if reports.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\n--- Integrity Diagnosis for Hash-Mismatched Groups ---\n");
+    for report in reports {
+        let verdict_label = match &report.verdict {
+            MismatchVerdict::OneSideCorrupted { .. } => "ONE SIDE CORRUPTED (repairable from healthy copy)",
+            MismatchVerdict::MetadataOnlyDifference => "METADATA-ONLY AUDIO DIFF (decoded PCM identical)",
+            MismatchVerdict::ContentDiffers => "CONTENT DIFFERS (all checked copies healthy)",
+            MismatchVerdict::AllCorrupted => "ALL COPIES CORRUPTED",
+        };
+        let _ = writeln!(out, "[{verdict_label}] {}", report.key);
+        for file in &report.files {
+            let status = match &file.health {
+                FileHealthStatus::Healthy => "HEALTHY".to_string(),
+                FileHealthStatus::Corrupted(err) => format!("CORRUPTED: {err}"),
+                FileHealthStatus::Unchecked => "UNCHECKED".to_string(),
+            };
+            let _ = writeln!(out, "  - \"{}\" -> {status}", file.path.to_string_lossy());
+        }
+    }
+    out
+}
 
 pub(crate) fn scan_duplicates(a: Weak<MainWindow>, sd: ScanData) {
     thread::Builder::new()
@@ -36,7 +62,14 @@ pub(crate) fn scan_duplicates(a: Weak<MainWindow>, sd: ScanData) {
 
             set_common_settings(&mut tool, &sd.custom_settings, &sd.stop_flag);
             tool.search(&sd.stop_flag, Some(&sd.progress_sender));
-            let (critical, messages) = get_text_messages(&tool);
+            if matches!(check_method, CheckingMethod::NameTimestampDiffHash | CheckingMethod::RelativePathDiffHash) && !tool.get_stopped_search() {
+                tool.diagnose_modified_files(&sd.stop_flag, Some(&sd.progress_sender));
+            }
+            let (critical, mut messages) = get_text_messages(&tool);
+            let diagnosis_summary = format_mismatch_diagnoses_summary(tool.get_mismatch_diagnoses());
+            if !diagnosis_summary.is_empty() {
+                messages.push_str(&diagnosis_summary);
+            }
 
             let mut vector;
             if tool.get_use_reference() {
@@ -50,11 +83,12 @@ pub(crate) fn scan_duplicates(a: Weak<MainWindow>, sd: ScanData) {
                             .map(|(original, other)| (Some(original), other))
                             .collect::<Vec<_>>();
                     }
-                    CheckingMethod::Name | CheckingMethod::Size | CheckingMethod::SizeName => {
+                    CheckingMethod::Name | CheckingMethod::Size | CheckingMethod::SizeName | CheckingMethod::NameTimestampDiffHash | CheckingMethod::RelativePathDiffHash => {
                         let values: Vec<_> = match tool.get_params().check_method {
                             CheckingMethod::Name => tool.get_files_with_identical_name_referenced().values().cloned().collect(),
                             CheckingMethod::Size => tool.get_files_with_identical_size_referenced().values().cloned().collect(),
                             CheckingMethod::SizeName => tool.get_files_with_identical_size_names_referenced().values().cloned().collect(),
+                            CheckingMethod::NameTimestampDiffHash | CheckingMethod::RelativePathDiffHash => tool.get_files_modified_referenced().values().cloned().collect(),
                             _ => unreachable!("Invalid check method."),
                         };
                         vector = values.into_iter().map(|(original, other)| (Some(original), other)).collect::<Vec<_>>();
@@ -66,11 +100,12 @@ pub(crate) fn scan_duplicates(a: Weak<MainWindow>, sd: ScanData) {
                     CheckingMethod::Hash => {
                         vector = tool.get_files_sorted_by_hash().values().flatten().cloned().map(|items| (None, items)).collect::<Vec<_>>();
                     }
-                    CheckingMethod::Name | CheckingMethod::Size | CheckingMethod::SizeName => {
+                    CheckingMethod::Name | CheckingMethod::Size | CheckingMethod::SizeName | CheckingMethod::NameTimestampDiffHash | CheckingMethod::RelativePathDiffHash => {
                         let values: Vec<_> = match tool.get_params().check_method {
                             CheckingMethod::Name => tool.get_files_sorted_by_names().values().cloned().collect(),
                             CheckingMethod::Size => tool.get_files_sorted_by_size().values().cloned().collect(),
                             CheckingMethod::SizeName => tool.get_files_sorted_by_size_name().values().cloned().collect(),
+                            CheckingMethod::NameTimestampDiffHash | CheckingMethod::RelativePathDiffHash => tool.get_files_modified().values().cloned().collect(),
                             _ => unreachable!("Invalid check method."),
                         };
                         vector = values.into_iter().map(|items| (None, items)).collect::<Vec<_>>();
@@ -90,6 +125,7 @@ pub(crate) fn scan_duplicates(a: Weak<MainWindow>, sd: ScanData) {
                 CheckingMethod::Name => (info.number_of_duplicated_files_by_name, info.number_of_groups_by_name, 0),
                 CheckingMethod::Size => (info.number_of_duplicated_files_by_size, info.number_of_groups_by_size, info.lost_space_by_size),
                 CheckingMethod::SizeName => (info.number_of_duplicated_files_by_size_name, info.number_of_groups_by_size_name, info.lost_space_by_size),
+                CheckingMethod::NameTimestampDiffHash | CheckingMethod::RelativePathDiffHash => (info.number_of_files_modified, info.number_of_groups_modified, 0),
                 _ => unreachable!("invalid check method {:?}", tool.get_check_method()),
             };
             sd.shared_models.lock().expect("Mutex poisoned").shared_duplication_state = Some(tool);

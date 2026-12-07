@@ -41,6 +41,10 @@ pub enum CheckingMethod {
     SizeName,
     Size,
     Hash,
+    /// Same filename and modification timestamp, but different content hash (modified/damaged copies).
+    NameTimestampDiffHash,
+    /// Same relative path across included directories, but different content hash (mirror diff/corruption).
+    RelativePathDiffHash,
     AudioTags,
     AudioContent,
     VideoAudioContent,

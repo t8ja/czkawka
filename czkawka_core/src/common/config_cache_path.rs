@@ -168,12 +168,7 @@ pub fn set_config_cache_path(cache_name: &'static str, config_name: &'static str
     }
 }
 
-pub(crate) fn open_cache_folder(
-    cache_file_name: &str,
-    save_to_cache: bool,
-    use_json: bool,
-    warnings: &mut Vec<String>,
-) -> Option<((Option<File>, PathBuf), (Option<File>, PathBuf))> {
+pub(crate) fn get_cache_file_paths(cache_file_name: &str) -> Option<(PathBuf, PathBuf)> {
     let cache_dir = get_config_cache_path()?.cache_folder;
     let cache_file = cache_dir.join(cache_file_name);
     let json_file_name = match cache_file_name.strip_suffix(".bin") {
@@ -181,6 +176,16 @@ pub(crate) fn open_cache_folder(
         None => format!("{cache_file_name}.json"),
     };
     let cache_file_json = cache_dir.join(json_file_name);
+    Some((cache_file, cache_file_json))
+}
+
+pub(crate) fn open_cache_folder(
+    cache_file_name: &str,
+    save_to_cache: bool,
+    use_json: bool,
+    warnings: &mut Vec<String>,
+) -> Option<((Option<File>, PathBuf), (Option<File>, PathBuf))> {
+    let (cache_file, cache_file_json) = get_cache_file_paths(cache_file_name)?;
 
     let mut file_handler_default = None;
     let mut file_handler_json = None;

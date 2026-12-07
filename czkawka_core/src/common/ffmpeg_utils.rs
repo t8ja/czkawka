@@ -1,10 +1,13 @@
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::common::process_utils::disable_windows_console_window;
 use crate::flc;
 use crate::helpers::messages::Messages;
 use crate::tools::video_optimizer::{HardwareEncoder, VideoCodec};
+
+static FFMPEG_AVAILABLE_CACHE: OnceLock<bool> = OnceLock::new();
 
 /// Whether the external programs needed by the video tools can be started from `PATH`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +43,11 @@ fn program_starts(name: &str) -> bool {
     let mut command = Command::new(name);
     disable_windows_console_window(&mut command);
     command.arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+/// Checks once per process whether `ffmpeg` can be started from `PATH`.
+pub fn is_ffmpeg_available() -> bool {
+    *FFMPEG_AVAILABLE_CACHE.get_or_init(|| program_starts("ffmpeg"))
 }
 
 /// Checks which of `ffmpeg` and `ffprobe` can be started from `PATH`.

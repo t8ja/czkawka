@@ -244,10 +244,21 @@ impl Directories {
     }
 
     pub(crate) fn is_in_referenced_directory(&self, path: &Path) -> bool {
+        if self.reference_directories.is_empty() && self.reference_files.is_empty() {
+            return false;
+        }
+        #[cfg(target_family = "windows")]
+        let path = crate::common::normalize_windows_path(path);
+        #[cfg(target_family = "windows")]
+        let path = path.as_path();
+
         self.reference_directories.iter().any(|e| path.starts_with(e)) || self.reference_files.iter().any(|e| e.as_path() == path)
     }
 
     pub(crate) fn is_excluded_dir(&self, path: &Path) -> bool {
+        if self.excluded_directories.is_empty() {
+            return false;
+        }
         #[cfg(target_family = "windows")]
         let path = crate::common::normalize_windows_path(path);
         // We're assuming that `excluded_directories` are already normalized
@@ -255,6 +266,9 @@ impl Directories {
     }
 
     pub(crate) fn is_excluded_file(&self, path: &Path) -> bool {
+        if self.excluded_files.is_empty() {
+            return false;
+        }
         #[cfg(target_family = "windows")]
         let path = crate::common::normalize_windows_path(path);
         // We're assuming that `excluded_files` are already normalized
@@ -264,6 +278,9 @@ impl Directories {
     // Usually it is not required, because if main directory is excluded, then we don't run check on
     // every single children, different situation is with excluded single file
     pub(crate) fn is_excluded_item_in_dir(&self, path: &Path) -> bool {
+        if self.excluded_directories.is_empty() {
+            return false;
+        }
         #[cfg(target_family = "windows")]
         let path = crate::common::normalize_windows_path(path);
         #[cfg(target_family = "windows")]

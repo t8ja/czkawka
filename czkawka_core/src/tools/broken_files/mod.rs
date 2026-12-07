@@ -1,6 +1,8 @@
 use bitflags::bitflags;
 
 pub mod core;
+pub mod pdn;
+pub mod repair;
 #[cfg(test)]
 mod tests;
 pub mod traits;
@@ -9,6 +11,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub use repair::{BrokenFilesFixParams, ReferenceTwinIndex, SingleRepairSummary, repair_single_broken_file};
 use serde::{Deserialize, Serialize};
 
 use crate::common::model::FileEntry;
@@ -71,6 +74,7 @@ impl FileEntry {
 #[derive(Copy, Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum TypeOfFile {
     Image = 0,
+    Pdn,
     ArchiveZip,
     Audio,
     Pdf,
@@ -108,6 +112,7 @@ bitflags! {
 #[derive(Default, Clone, Copy)]
 pub struct Info {
     pub number_of_broken_files: usize,
+    pub number_of_repaired_files: usize,
     pub scanning_time: Duration,
 }
 

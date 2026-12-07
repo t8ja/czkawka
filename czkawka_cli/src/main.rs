@@ -10,6 +10,7 @@ use czkawka_core::common::config_cache_path::{print_infos_and_warnings, set_conf
 use czkawka_core::common::consts::DEFAULT_THREAD_SIZE;
 use czkawka_core::common::image::register_image_decoding_hooks;
 use czkawka_core::common::logger::{filtering_messages, print_version_mode, setup_logger};
+use czkawka_core::common::model::CheckingMethod;
 use czkawka_core::common::progress_data::ProgressData;
 use czkawka_core::common::set_number_of_threads;
 use czkawka_core::common::tool_data::{CommonData, DeleteMethod};
@@ -17,7 +18,7 @@ use czkawka_core::common::traits::{AllTraits, FixingItems, PrintResults, Search}
 use czkawka_core::tools::bad_extensions::{BadExtensions, BadExtensionsFixParams, BadExtensionsParameters};
 use czkawka_core::tools::bad_names::{BadNames, BadNamesParameters, NameFixerParams, NameIssues};
 use czkawka_core::tools::big_file::{BigFile, BigFileParameters, SearchMode};
-use czkawka_core::tools::broken_files::{BrokenFiles, BrokenFilesParameters, CheckedTypes};
+use czkawka_core::tools::broken_files::{BrokenFiles, BrokenFilesFixParams, BrokenFilesParameters, CheckedTypes};
 use czkawka_core::tools::disk_usage::{DiskUsage, DiskUsageParameters};
 use czkawka_core::tools::duplicate::{DuplicateFinder, DuplicateFinderParameters};
 use czkawka_core::tools::empty_files::{EmptyFiles, EmptyFilesParameters};
@@ -138,6 +139,9 @@ fn duplicates(duplicates: DuplicatesArgs, stop_flag: &Arc<AtomicBool>, progress_
         case_sensitive_name_comparison,
         minimal_prehash_cache_file_size,
         use_prehash_cache,
+        diagnose,
+        repair_broken,
+        backup,
     } = duplicates;
 
     validate_file_sizes(minimal_file_size, maximal_file_size);
@@ -159,6 +163,21 @@ fn duplicates(duplicates: DuplicatesArgs, stop_flag: &Arc<AtomicBool>, progress_
     set_advanced_delete(&mut tool, delete_method);
 
     tool.search(stop_flag, Some(progress_sender));
+
+    if diagnose || repair_broken {
+        if matches!(search_method, CheckingMethod::NameTimestampDiffHash | CheckingMethod::RelativePathDiffHash) {
+            if !tool.get_stopped_search() {
+                tool.diagnose_modified_files(stop_flag, Some(progress_sender));
+            }
+            if repair_broken && !tool.get_stopped_search() {
+                tool.repair_modified_corrupted_files(backup, stop_flag, Some(progress_sender));
+            }
+        } else {
+            tool.get_text_messages_mut()
+                .warnings
+                .push("--diagnose and --repair-broken only apply to MODIFIED and RELPATH_MODIFIED search methods.".to_string());
+        }
+    }
 
     save_and_write_results_to_writer(&tool, &common_cli_items)
 }
@@ -362,6 +381,10 @@ fn broken_files(broken_files: BrokenFilesArgs, stop_flag: &Arc<AtomicBool>, prog
         common_cli_items,
         delete_method,
         checked_types,
+        fix_broken,
+        repair_from,
+        no_standalone_repair,
+        backup,
     } = broken_files;
 
     let mut checked_type = CheckedTypes::NONE;
@@ -375,6 +398,16 @@ fn broken_files(broken_files: BrokenFilesArgs, stop_flag: &Arc<AtomicBool>, prog
     set_simple_delete(&mut tool, delete_method);
 
     tool.search(stop_flag, Some(progress_sender));
+
+    if fix_broken && !tool.get_stopped_search() {
+        let fix_params = BrokenFilesFixParams {
+            reference_dirs: repair_from,
+            allow_standalone_repair: !no_standalone_repair,
+            create_backup: backup,
+            dry_run: delete_method.dry_run,
+        };
+        tool.fix_items(stop_flag, Some(progress_sender), fix_params);
+    }
 
     save_and_write_results_to_writer(&tool, &common_cli_items)
 }

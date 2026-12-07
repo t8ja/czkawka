@@ -6,7 +6,8 @@ use std::time::Instant;
 use crossbeam_channel::Sender;
 use fun_time::fun_time;
 
-use crate::common::consts::{AUDIO_FILES_CONTENT_EXTENSIONS, AUDIO_FILES_TAGS_EXTENSIONS};
+use crate::common::consts::{AUDIO_FILES_CONTENT_EXTENSIONS, AUDIO_FILES_FFMPEG_EXTRA_EXTENSIONS, AUDIO_FILES_TAGS_EXTENSIONS};
+use crate::common::ffmpeg_utils::is_ffmpeg_available;
 use crate::common::model::{CheckingMethod, WorkContinueStatus};
 use crate::common::progress_data::ProgressData;
 use crate::common::tool_data::{CommonData, CommonToolData, DeleteItemType, DeleteMethod};
@@ -23,12 +24,20 @@ impl Search for SameMusic {
         let start_time = Instant::now();
 
         let () = (|| {
-            let audio_extensions = match self.params.check_type {
-                CheckingMethod::AudioTags => AUDIO_FILES_TAGS_EXTENSIONS,
-                CheckingMethod::AudioContent => AUDIO_FILES_CONTENT_EXTENSIONS,
+            let mut audio_extensions: Vec<&str> = match self.params.check_type {
+                CheckingMethod::AudioTags => AUDIO_FILES_TAGS_EXTENSIONS.to_vec(),
+                CheckingMethod::AudioContent => {
+                    let mut exts = AUDIO_FILES_CONTENT_EXTENSIONS.to_vec();
+                    if is_ffmpeg_available() {
+                        exts.extend_from_slice(AUDIO_FILES_FFMPEG_EXTRA_EXTENSIONS);
+                    }
+                    exts
+                }
                 _ => unreachable!(),
             };
-            if self.prepare_items(Some(audio_extensions)).is_err() {
+            audio_extensions.sort_unstable();
+            audio_extensions.dedup();
+            if self.prepare_items(Some(&audio_extensions)).is_err() {
                 return;
             }
             self.common_data.use_reference_folders = !self.common_data.directories.reference_directories.is_empty() || !self.common_data.directories.reference_files.is_empty();

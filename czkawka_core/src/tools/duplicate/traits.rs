@@ -12,7 +12,7 @@ use crate::common::model::{CheckingMethod, WorkContinueStatus};
 use crate::common::progress_data::ProgressData;
 use crate::common::tool_data::{CommonData, CommonToolData, DeleteItemType, DeleteMethod};
 use crate::common::traits::{AllTraits, DebugPrint, DeletingItems, PrintResults, Search};
-use crate::tools::duplicate::{DuplicateFinder, DuplicateFinderParameters, Info};
+use crate::tools::duplicate::{DuplicateFinder, DuplicateFinderParameters, FileHealthStatus, Info, MismatchVerdict};
 
 impl AllTraits for DuplicateFinder {}
 
@@ -33,6 +33,7 @@ impl DeletingItems for DuplicateFinder {
                     CheckingMethod::SizeName => self.files_with_identical_size_names_referenced.values().cloned().collect::<Vec<_>>(),
                     CheckingMethod::Size => self.files_with_identical_size_referenced.values().cloned().collect::<Vec<_>>(),
                     CheckingMethod::Hash => self.files_with_identical_hashes_referenced.values().flatten().cloned().collect::<Vec<_>>(),
+                    CheckingMethod::NameTimestampDiffHash | CheckingMethod::RelativePathDiffHash => self.files_modified_by_key_referenced.values().cloned().collect::<Vec<_>>(),
                     _ => panic!(),
                 };
                 return self.delete_simple_elements_and_add_to_messages(stop_flag, progress_sender, DeleteItemType::HardlinkingFiles(hardlink_items));
@@ -56,6 +57,9 @@ impl DeletingItems for DuplicateFinder {
                     .flatten()
                     .flat_map(|(_, files)| files.iter().cloned())
                     .collect(),
+                CheckingMethod::NameTimestampDiffHash | CheckingMethod::RelativePathDiffHash => {
+                    self.files_modified_by_key_referenced.values().flat_map(|(_, files)| files.iter().cloned()).collect()
+                }
                 _ => panic!(),
             };
             return self.delete_simple_elements_and_add_to_messages(stop_flag, progress_sender, DeleteItemType::DeletingFiles(files_to_delete));
@@ -66,6 +70,7 @@ impl DeletingItems for DuplicateFinder {
             CheckingMethod::SizeName => self.files_with_identical_size_names.values().cloned().collect::<Vec<_>>(),
             CheckingMethod::Hash => self.files_with_identical_hashes.values().flatten().cloned().collect::<Vec<_>>(),
             CheckingMethod::Size => self.files_with_identical_size.values().cloned().collect::<Vec<_>>(),
+            CheckingMethod::NameTimestampDiffHash | CheckingMethod::RelativePathDiffHash => self.files_modified_by_key.values().cloned().collect::<Vec<_>>(),
             _ => panic!(),
         };
         self.delete_advanced_elements_and_add_to_messages(stop_flag, progress_sender, files_to_delete)
@@ -112,6 +117,12 @@ impl Search for DuplicateFinder {
                         return;
                     }
                 }
+                CheckingMethod::NameTimestampDiffHash | CheckingMethod::RelativePathDiffHash => {
+                    self.common_data.stopped_search = self.check_files_modified(stop_flag, progress_sender) == WorkContinueStatus::Stop;
+                    if self.common_data.stopped_search {
+                        return;
+                    }
+                }
                 _ => panic!(),
             }
             if self.delete_files(stop_flag, progress_sender) == WorkContinueStatus::Stop {
@@ -145,6 +156,10 @@ impl DebugPrint for DuplicateFinder {
             self.information.number_of_duplicated_files_by_name, self.information.number_of_groups_by_name
         );
         println!(
+            "Number of modified files(in groups) - {} ({})",
+            self.information.number_of_files_modified, self.information.number_of_groups_modified
+        );
+        println!(
             "Lost space by size - {} ({} bytes)",
             format_size(self.information.lost_space_by_size, BINARY),
             self.information.lost_space_by_size
@@ -165,6 +180,8 @@ impl DebugPrint for DuplicateFinder {
         println!("Files with identical size names referenced - {}", self.files_with_identical_size_names_referenced.len());
         println!("Files with identical size referenced - {}", self.files_with_identical_size_referenced.len());
         println!("Files with identical hashes referenced - {}", self.files_with_identical_hashes_referenced.len());
+        println!("Files modified by key - {}", self.files_modified_by_key.len());
+        println!("Files modified by key referenced - {}", self.files_modified_by_key_referenced.len());
         println!("Checking Method - {:?}", self.get_params().check_method);
         self.debug_print_common();
         println!("-----------------------------------------");
@@ -344,6 +361,96 @@ impl PrintResults for DuplicateFinder {
                     write!(writer, "Not found any duplicates.")?;
                 }
             }
+            CheckingMethod::NameTimestampDiffHash | CheckingMethod::RelativePathDiffHash => {
+                if !self.mismatch_diagnoses.is_empty() {
+                    writeln!(
+                        writer,
+                        "-------------------------------------------------Diagnosed hash-mismatched files-------------------------------------------------"
+                    )?;
+                    writeln!(
+                        writer,
+                        "Found {} differing files in {} groups (repaired: {}).",
+                        self.information.number_of_files_modified, self.information.number_of_groups_modified, self.information.number_of_repaired_files
+                    )?;
+                    for report in &self.mismatch_diagnoses {
+                        let verdict = match &report.verdict {
+                            MismatchVerdict::OneSideCorrupted { .. } => "ONE SIDE CORRUPTED",
+                            MismatchVerdict::MetadataOnlyDifference => "METADATA-ONLY AUDIO DIFF (identical decoded PCM)",
+                            MismatchVerdict::ContentDiffers => "CONTENT DIFFERS",
+                            MismatchVerdict::AllCorrupted => "ALL COPIES CORRUPTED",
+                        };
+                        writeln!(writer, "\n---- {} - [{}] - {} files", report.key, verdict, report.files.len())?;
+                        for file in &report.files {
+                            let status = match &file.health {
+                                FileHealthStatus::Healthy => "HEALTHY".to_string(),
+                                FileHealthStatus::Corrupted(err) => format!("CORRUPTED ({err})"),
+                                FileHealthStatus::Unchecked => "UNCHECKED".to_string(),
+                            };
+                            writeln!(
+                                writer,
+                                "\"{}\" - {} - hash={} - {}",
+                                file.path.to_string_lossy(),
+                                format_size(file.size, BINARY),
+                                file.hash,
+                                status
+                            )?;
+                        }
+                    }
+                } else if !self.files_modified_by_key.is_empty() {
+                    writeln!(
+                        writer,
+                        "-------------------------------------------------Files with differing hashes-------------------------------------------------"
+                    )?;
+                    writeln!(
+                        writer,
+                        "Found {} differing files in {} groups.",
+                        self.information.number_of_files_modified, self.information.number_of_groups_modified,
+                    )?;
+                    for (key, vector) in &self.files_modified_by_key {
+                        writeln!(writer, "\n---- {} - {} files", key, vector.len())?;
+                        for file_entry in vector {
+                            writeln!(
+                                writer,
+                                "\"{}\" - {} - hash={}",
+                                file_entry.path.to_string_lossy(),
+                                format_size(file_entry.size, BINARY),
+                                file_entry.hash
+                            )?;
+                        }
+                    }
+                } else if !self.files_modified_by_key_referenced.is_empty() {
+                    writeln!(
+                        writer,
+                        "-------------------------------------------------Files with differing hashes in referenced folders-------------------------------------------------"
+                    )?;
+                    writeln!(
+                        writer,
+                        "Found {} differing files in {} groups.",
+                        self.information.number_of_files_modified, self.information.number_of_groups_modified,
+                    )?;
+                    for (key, (ref_entry, vector)) in &self.files_modified_by_key_referenced {
+                        writeln!(writer, "\n---- {} - {} differing files", key, vector.len())?;
+                        writeln!(
+                            writer,
+                            "Reference file - \"{}\" - {} - hash={}",
+                            ref_entry.path.to_string_lossy(),
+                            format_size(ref_entry.size, BINARY),
+                            ref_entry.hash
+                        )?;
+                        for file_entry in vector {
+                            writeln!(
+                                writer,
+                                "\"{}\" - {} - hash={}",
+                                file_entry.path.to_string_lossy(),
+                                format_size(file_entry.size, BINARY),
+                                file_entry.hash
+                            )?;
+                        }
+                    }
+                } else {
+                    write!(writer, "Not found any files with differing hashes.")?;
+                }
+            }
             _ => panic!(),
         }
 
@@ -352,6 +459,10 @@ impl PrintResults for DuplicateFinder {
 
     // TODO - check if is possible to save also data in header about size and name in SizeName mode - https://github.com/qarmin/czkawka/issues/1137
     fn save_results_to_file_as_json(&self, file_name: &str, pretty_print: bool) -> io::Result<()> {
+        if matches!(self.get_params().check_method, CheckingMethod::NameTimestampDiffHash | CheckingMethod::RelativePathDiffHash) && !self.mismatch_diagnoses.is_empty() {
+            return self.save_results_to_file_as_json_internal(file_name, &self.mismatch_diagnoses, pretty_print);
+        }
+
         if self.get_use_reference() {
             match self.get_params().check_method {
                 CheckingMethod::Name => self.save_results_to_file_as_json_internal(file_name, &self.files_with_identical_names_referenced, pretty_print),
@@ -360,6 +471,9 @@ impl PrintResults for DuplicateFinder {
                 }
                 CheckingMethod::Size => self.save_results_to_file_as_json_internal(file_name, &self.files_with_identical_size_referenced, pretty_print),
                 CheckingMethod::Hash => self.save_results_to_file_as_json_internal(file_name, &self.files_with_identical_hashes_referenced, pretty_print),
+                CheckingMethod::NameTimestampDiffHash | CheckingMethod::RelativePathDiffHash => {
+                    self.save_results_to_file_as_json_internal(file_name, &self.files_modified_by_key_referenced, pretty_print)
+                }
                 _ => panic!(),
             }
         } else {
@@ -368,6 +482,9 @@ impl PrintResults for DuplicateFinder {
                 CheckingMethod::SizeName => self.save_results_to_file_as_json_internal(file_name, &self.files_with_identical_size_names.values().collect::<Vec<_>>(), pretty_print),
                 CheckingMethod::Size => self.save_results_to_file_as_json_internal(file_name, &self.files_with_identical_size, pretty_print),
                 CheckingMethod::Hash => self.save_results_to_file_as_json_internal(file_name, &self.files_with_identical_hashes, pretty_print),
+                CheckingMethod::NameTimestampDiffHash | CheckingMethod::RelativePathDiffHash => {
+                    self.save_results_to_file_as_json_internal(file_name, &self.files_modified_by_key, pretty_print)
+                }
                 _ => panic!(),
             }
         }
@@ -398,5 +515,6 @@ impl CommonData for DuplicateFinder {
             || self.get_information().number_of_duplicated_files_by_name > 0
             || self.get_information().number_of_duplicated_files_by_size > 0
             || self.get_information().number_of_duplicated_files_by_size_name > 0
+            || self.get_information().number_of_groups_modified > 0
     }
 }

@@ -300,6 +300,9 @@ fn translate_items(app: &MainWindow) {
     translation.set_clean_button_text(flk!("clean_button_text").into());
     translation.set_clean_text(flk!("clean_text").into());
     translation.set_clean_confirmation_text(flk!("clean_confirmation_text").into());
+    translation.set_repair_button_text(flk!("repair_button_text").into());
+    translation.set_repair_broken_text(flk!("repair_broken_text").into());
+    translation.set_repair_broken_confirmation_text(flk!("repair_broken_confirmation_text").into());
     translation.set_crop_videos_text(flk!("crop_videos_text").into());
     translation.set_crop_video_confirmation_text(flk!("crop_video_confirmation_text").into());
     translation.set_crop_reencode_video_text(flk!("crop_reencode_video_text").into());

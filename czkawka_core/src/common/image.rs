@@ -5,6 +5,7 @@ use std::path::Path;
 use fast_image_resize::{FilterType as FirFilterType, ResizeAlg, ResizeOptions as FirResizeOptions, Resizer};
 use image::{DynamicImage, ImageReader};
 use little_exif::exif_tag::ExifTag;
+use little_exif::filetype::FileExtension;
 use little_exif::ifd::ExifTagGroup;
 use little_exif::metadata::Metadata;
 use log::{error, trace};
@@ -85,12 +86,16 @@ pub fn get_dynamic_image_from_path(path: &str, opts: Option<ImgResizeOptions>) -
     }
 
     let res = panic::catch_unwind(|| {
-        let img = match image_type {
+        let (img, rotation) = match image_type {
             ImageType::Normal => {
                 let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-                get_dynamic_image_from_bytes(&bytes, ImageType::Normal).map_err(|e| flc!("core_image_open_failed", path = path, reason = e))?
+                let decoded = get_dynamic_image_from_bytes(&bytes, ImageType::Normal).map_err(|e| flc!("core_image_open_failed", path = path, reason = e))?;
+                // Reuse the already-read buffer for EXIF orientation instead of reading the file from disk twice.
+                let rotation = get_rotation_from_exif_bytes(path, &bytes).unwrap_or(None);
+                (decoded, rotation)
             }
-            ImageType::Raw => get_raw_image(path).map_err(|e| flc!("core_image_open_failed", path = path, reason = e))?,
+            // rawler applies the orientation from the metadata of the raw file itself
+            ImageType::Raw => (get_raw_image(path).map_err(|e| flc!("core_image_open_failed", path = path, reason = e))?, None),
         };
 
         if img.width() == 0 || img.height() == 0 {
@@ -103,26 +108,13 @@ pub fn get_dynamic_image_from_path(path: &str, opts: Option<ImgResizeOptions>) -
         let original_width = img.width();
         let original_height = img.height();
 
-        if let Some(opts) = opts {
-            Ok((resize_image(img, opts), original_width, original_height))
-        } else {
-            Ok((img, original_width, original_height))
-        }
+        let img = if let Some(opts) = opts { resize_image(img, opts) } else { img };
+        Ok((img, original_width, original_height, rotation))
     });
 
     if let Ok(res) = res {
         match res {
-            Ok((img, w, h)) => {
-                let rotation = match image_type {
-                    // rawler applies the orientation from the metadata of the raw file itself
-                    ImageType::Raw => None,
-                    ImageType::Normal => get_rotation_from_exif(path).unwrap_or({
-                        // TODO - library doesn't properly read some files
-                        // Also, even light problems, causes completely failing to read tags from file(e.g. invalid tag type)
-                        //warn!("Failed to read EXIF rotation from {path}: {e}");
-                        None
-                    }),
-                };
+            Ok((img, w, h, rotation)) => {
                 let img_rotated = apply_exif_orientation(img, rotation);
 
                 Ok(LoadedImage {
@@ -226,9 +218,8 @@ pub fn check_if_can_display_image(path: &str) -> bool {
         return false;
     };
     let extension_str = extension.to_string_lossy().to_lowercase();
-    let allowed_extensions = &[IMAGE_RS_EXTENSIONS, RAW_IMAGE_EXTENSIONS, HEIC_EXTENSIONS].concat();
-
-    allowed_extensions.iter().any(|ext| &extension_str == ext)
+    let ext = extension_str.as_str();
+    IMAGE_RS_EXTENSIONS.contains(&ext) || RAW_IMAGE_EXTENSIONS.contains(&ext) || HEIC_EXTENSIONS.contains(&ext)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,6 +263,45 @@ pub(crate) fn apply_exif_orientation(image: DynamicImage, orientation: Option<Ex
     }
 }
 
+fn get_rotation_from_exif_bytes(path: &str, bytes: &Vec<u8>) -> Result<Option<ExifOrientation>, std::io::Error> {
+    if let Some(extension) = Path::new(path).extension()
+        && HEIC_EXTENSIONS.contains(&extension.to_string_lossy().to_lowercase().as_str())
+    {
+        return Ok(None); // the HEIF decoder already applies orientation
+    }
+
+    let Some(file_ext) = FileExtension::auto_detect(&mut std::io::Cursor::new(bytes.as_slice())) else {
+        return Ok(None);
+    };
+    if matches!(file_ext, FileExtension::NAKED_JXL) {
+        return Ok(None);
+    }
+
+    let res = panic::catch_unwind(|| {
+        let metadata = match Metadata::new_from_vec(bytes, file_ext) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => return Ok(None),
+            Err(e) if e.to_string().contains("No EXIF data") => return Ok(None),
+            Err(e) if e.to_string().contains("No metadata found") => return Ok(None),
+            Err(e) => return Err(e),
+        };
+
+        if let Some(ExifTag::Orientation(values)) = metadata.get_tag_by_hex(0x0112, Some(ExifTagGroup::GENERIC)).next()
+            && let Some(&value) = values.first()
+        {
+            return Ok(ExifOrientation::from_exif_value(value));
+        }
+        Ok(None)
+    });
+
+    res.unwrap_or_else(|_| {
+        let message = create_crash_message("little-exif", path, "https://github.com/TechnikTobi/little_exif");
+        error!("{message}");
+        Err(std::io::Error::other("Panic in get_rotation_from_exif_bytes"))
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn get_rotation_from_exif(path: &str) -> Result<Option<ExifOrientation>, std::io::Error> {
     if let Some(extension) = Path::new(path).extension()
         && HEIC_EXTENSIONS.contains(&extension.to_string_lossy().to_lowercase().as_str())

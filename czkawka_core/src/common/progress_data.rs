@@ -18,6 +18,7 @@ pub enum DuplicateStage {
     LoadingHashCache(CacheLoadPhase),
     FullHashing,
     SavingHashCache,
+    DiagnosingModified,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -88,6 +89,7 @@ pub enum ToolStage {
     SymlinkingFiles,
     OptimizingVideos,
     CleaningExif,
+    RepairingFiles,
 
     Duplicate(DuplicateStage),
     SameMusic(SameMusicMode, SameMusicStage),
@@ -106,7 +108,14 @@ impl ToolStage {
     pub fn is_special_non_tool_stage(self) -> bool {
         matches!(
             self,
-            Self::DeletingFiles | Self::RenamingFiles | Self::MovingFiles | Self::HardlinkingFiles | Self::SymlinkingFiles | Self::OptimizingVideos | Self::CleaningExif
+            Self::DeletingFiles
+                | Self::RenamingFiles
+                | Self::MovingFiles
+                | Self::HardlinkingFiles
+                | Self::SymlinkingFiles
+                | Self::OptimizingVideos
+                | Self::CleaningExif
+                | Self::RepairingFiles
         )
     }
 
@@ -181,7 +190,8 @@ impl ToolStage {
             | Self::HardlinkingFiles
             | Self::SymlinkingFiles
             | Self::OptimizingVideos
-            | Self::CleaningExif => 0,
+            | Self::CleaningExif
+            | Self::RepairingFiles => 0,
 
             Self::Duplicate(s) => match s {
                 DuplicateStage::HidingHardLinks => 1,
@@ -190,7 +200,7 @@ impl ToolStage {
                 DuplicateStage::SavingPreHashCache => 4,
                 DuplicateStage::LoadingHashCache(_) => 5,
                 DuplicateStage::FullHashing => 6,
-                DuplicateStage::SavingHashCache => 7,
+                DuplicateStage::SavingHashCache | DuplicateStage::DiagnosingModified => 7,
             },
 
             Self::SameMusic(mode, s) => match (mode, s) {
@@ -250,7 +260,8 @@ impl ToolStage {
             | Self::HardlinkingFiles
             | Self::SymlinkingFiles
             | Self::OptimizingVideos
-            | Self::CleaningExif => 0,
+            | Self::CleaningExif
+            | Self::RepairingFiles => 0,
             Self::Duplicate(_) | Self::SameMusic(SameMusicMode::AudioContent, _) => 7,
             Self::SameMusic(SameMusicMode::AudioTags, _) => 4,
             Self::SimilarImages(_) | Self::ExifRemover(_) | Self::SimilarVideos(SimilarVideosMode::VisualHash, _) => 3,
@@ -392,6 +403,7 @@ impl ProgressData {
             | ToolStage::SimilarVideos(_, SimilarVideosStage::HidingHardLinks) => flc!("stage_hiding_links", items_stats = items_stats),
             ToolStage::Duplicate(DuplicateStage::PreHashing) => flc!("stage_analyzed_partial_hash", items_stats = items_stats, size_stats = size_stats),
             ToolStage::Duplicate(DuplicateStage::FullHashing) => flc!("stage_analyzed_full_hash", items_stats = items_stats, size_stats = size_stats),
+            ToolStage::Duplicate(DuplicateStage::DiagnosingModified) => flc!("stage_diagnosing_modified", items_stats = items_stats),
             ToolStage::SameMusic(_, SameMusicStage::ReadingTags) => flc!("stage_checked_tags", items_stats = items_stats),
             ToolStage::SameMusic(_, SameMusicStage::ComparingTags) => flc!("stage_compared_tags", items_stats = items_stats),
             ToolStage::SameMusic(_, SameMusicStage::CalculatingFingerprints) | ToolStage::SimilarVideos(_, SimilarVideosStage::CalculatingAudioFingerprints) => {
@@ -426,6 +438,8 @@ impl ProgressData {
             ToolStage::OptimizingVideos => flc!("stage_optimizing_no_size_videos", items_stats = items_stats),
             ToolStage::CleaningExif if has_size => flc!("stage_cleaning_exif", items_stats = items_stats, size_stats = size_stats),
             ToolStage::CleaningExif => flc!("stage_cleaning_no_size_exif", items_stats = items_stats),
+            ToolStage::RepairingFiles if has_size => flc!("stage_repairing_files", items_stats = items_stats, size_stats = size_stats),
+            ToolStage::RepairingFiles => flc!("stage_repairing_no_size_files", items_stats = items_stats),
         }
     }
 }

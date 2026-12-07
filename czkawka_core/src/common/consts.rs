@@ -12,6 +12,7 @@ pub const IMAGE_RS_SIMILAR_IMAGES_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", 
 pub const IMAGE_RS_BROKEN_FILES_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "tiff", "tif", "tga", "ff", "jif", "jfi", "gif", "bmp", "ico", "jfif", "jpe", "pnz", "dib", "webp", "exr", "avif", "jxl",
 ];
+pub const PDN_FILES_EXTENSIONS: &[&str] = &["pdn"];
 pub const HEIC_EXTENSIONS: &[&str] = &["heif", "heifs", "heic", "heics", "avci", "avcs", "hif"];
 pub const ZIP_FILES_EXTENSIONS: &[&str] = &["zip", "jar"];
 pub const SEVENZ_FILES_EXTENSIONS: &[&str] = &["7z"];
@@ -34,13 +35,13 @@ pub const AUDIO_FILES_TAGS_EXTENSIONS: &[&str] = &[
     "mp3", "mp2", "mp1", "flac", "wav", "wave", "ogg", "oga", "opus", "aac", "wma", "aiff", "aif", "afc", "aifc", "m4a", "m4b", "m4p", "mp4a", "mp2a", "mpga", "m3a", "ape", "wv",
     "mpc", "spx", "weba", "pcm",
 ];
-// Extensions symphonia can decode (features = "all": ogg/isomp4/mkv/aiff/wav/caf; codecs aac/alac/flac/mp1-3/pcm/vorbis).
-// No opus (codec absent), no wma (ASF format absent - files would be falsely flagged as broken).
+// Extensions symphonia can decode natively (features = "all": ogg/isomp4/mkv/aiff/wav/caf; codecs aac/alac/flac/mp1-3/pcm/vorbis).
 pub const AUDIO_FILES_CONTENT_EXTENSIONS: &[&str] = &[
-    "mp3", "mp2", "mp1", "mp2a", "mpga", "m3a", "flac", "wav", "wave", "pcm", "ogg",
-    "oga", // Vorbis works; OGG Opus returns UnsupportedCodec which broken_files treats as not-broken
-    "aac", "m4a", "m4b", "m4p", "mp4a", "aiff", "aif", "aifc", "weba",
+    "mp3", "mp2", "mp1", "mp2a", "mpga", "m3a", "flac", "wav", "wave", "pcm", "ogg", "oga", // Vorbis natively; OGG Opus uses ffmpeg fallback when available
+    "aac", "m4a", "m4b", "m4p", "mp4a", "aiff", "aif", "aifc", "caf", "weba",
 ];
+// Additional audio formats verified/fingerprinted via ffmpeg fallback when ffmpeg is installed.
+pub const AUDIO_FILES_FFMPEG_EXTRA_EXTENSIONS: &[&str] = &["opus", "wma", "wv", "ape", "mpc", "ac3", "dts", "mka", "amr"];
 pub const VIDEO_FILES_EXTENSIONS: &[&str] = &[
     "mp4", "m4v", "mkv", "avi", "mov", "webm", "flv", "wmv", // Popular
     "mpeg", "mpg", "mpe", "m2ts", "vob", "evo", // MPEG / broadcast, "ts"

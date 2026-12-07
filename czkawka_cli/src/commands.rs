@@ -207,8 +207,8 @@ pub struct DuplicatesArgs {
         long,
         default_value = "HASH",
         value_parser = parse_checking_method_duplicate,
-        help = "Search method (NAME, SIZE, SIZE_NAME, HASH)",
-        long_help = "Methods to search files.\nNAME - Fast but rarely usable,\nSIZE - Fast but not accurate, checking by the file's size,\nSIZE_NAME - Checking by both the file's size and name,\nHASH - The slowest method, checking by the hash of the entire file"
+        help = "Search method (NAME, SIZE, SIZE_NAME, HASH, MODIFIED, RELPATH_MODIFIED)",
+        long_help = "Methods to search files.\nNAME - Fast but rarely usable,\nSIZE - Fast but not accurate, checking by the file's size,\nSIZE_NAME - Checking by both the file's size and name,\nHASH - Checking by the hash of the entire file,\nMODIFIED - Finds files with the same name and modification timestamp but different content hashes (silent corruption / bit-rot),\nRELPATH_MODIFIED - Finds files at the same relative path across two or more included directories that have different content hashes"
     )]
     pub search_method: CheckingMethod,
     #[clap(flatten)]
@@ -226,6 +226,24 @@ pub struct DuplicatesArgs {
     pub case_sensitive_name_comparison: CaseSensitiveNameComparison,
     #[clap(flatten)]
     pub allow_hard_links: AllowHardLinks,
+    #[clap(
+        long,
+        help = "Diagnose hash-mismatched files (MODIFIED / RELPATH_MODIFIED)",
+        long_help = "For MODIFIED and RELPATH_MODIFIED search methods, run deep integrity checks (and decoded PCM comparison for audio files) on every mismatched group to distinguish bit-rot/corruption from tag-only or genuine content differences."
+    )]
+    pub diagnose: bool,
+    #[clap(
+        long,
+        help = "Atomically repair verified-corrupted copies from verified-healthy siblings",
+        long_help = "Implies --diagnose. For groups where one copy is verified healthy and another is verified corrupted, atomically replace the corrupted copy with a BLAKE3-verified copy of the healthy sibling (respects -Q/--dry-run)."
+    )]
+    pub repair_broken: bool,
+    #[clap(
+        long,
+        help = "Save a .bak backup copy before replacing a corrupted file",
+        long_help = "When used with --repair-broken, saves the original corrupted file as <file>.bak before atomically replacing it."
+    )]
+    pub backup: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -534,9 +552,34 @@ pub struct BrokenFilesArgs {
         default_values = ["PDF", "AUDIO", "IMAGE", "ARCHIVE", "FONT", "MARKUP"],
         value_parser = parse_broken_files,
         help = "Checking file types (PDF, AUDIO, IMAGE, ARCHIVE, FONT, MARKUP, VIDEO_FFPROBE, VIDEO_FFMPEG)",
-        long_help = "Methods to search files - by default all types except video are checked (VIDEO_FFPROBE and VIDEO_FFMPEG require ffmpeg to be installed).\nPDF - finds broken PDF files,\nAUDIO - finds broken audio files,\nIMAGE - finds broken image files,\nARCHIVE - finds broken archive files (zip, 7z, gz, tar, zst, bz2, xz),\nFONT - finds broken font files (ttf, otf, ttc),\nMARKUP - finds broken JSON/XML/TOML/YAML/SVG files,\nVIDEO_FFPROBE - quick video check using ffprobe (header validation),\nVIDEO_FFMPEG - deep video check using ffmpeg (full decode)"
+        long_help = "Methods to search files - by default all types except video are checked (VIDEO_FFPROBE and VIDEO_FFMPEG require ffmpeg to be installed).\nPDF - finds broken PDF files,\nAUDIO - finds broken audio files (with FLAC MD5/CRC verification and ffmpeg fallback),\nIMAGE - finds broken image files (including Paint.NET .pdn files),\nARCHIVE - finds broken archive files (zip with full entry CRC verification, 7z, gz, tar, zst, bz2, xz),\nFONT - finds broken font files (ttf, otf, ttc),\nMARKUP - finds broken JSON/XML/TOML/YAML/SVG files,\nVIDEO_FFPROBE - quick video check using ffprobe (header validation),\nVIDEO_FFMPEG - deep video check using ffmpeg (full decode)"
     )]
     pub checked_types: Vec<CheckedTypes>,
+    #[clap(
+        short = 'F',
+        long,
+        help = "Attempt safe atomic repair of detected broken files",
+        long_help = "Attempt to repair detected broken files using (1) verified healthy twins from --repair-from directories, (2) native Paint.NET (.pdn) repair, or (3) lossless ffmpeg container remuxing with post-repair verification. Respects -Q/--dry-run."
+    )]
+    pub fix_broken: bool,
+    #[clap(
+        long,
+        help = "Healthy mirror directory(ies) to search for intact twin copies",
+        long_help = "One or more directories containing healthy backup/mirror copies used by -F/--fix-broken to atomically replace corrupted files after verifying both source integrity and BLAKE3 equality."
+    )]
+    pub repair_from: Vec<PathBuf>,
+    #[clap(
+        long,
+        help = "Only repair from --repair-from twins (disable standalone .pdn / ffmpeg remux repair)",
+        long_help = "Disables standalone repair strategies (.pdn structural repair and ffmpeg container remux) so only verified twin replacement from --repair-from directories is performed."
+    )]
+    pub no_standalone_repair: bool,
+    #[clap(
+        long,
+        help = "Save a .bak backup copy before replacing a repaired file",
+        long_help = "When used with -F/--fix-broken, keeps the original broken file as <file>.bak before atomically replacing it."
+    )]
+    pub backup: bool,
 }
 
 #[derive(Debug, clap::Args)]

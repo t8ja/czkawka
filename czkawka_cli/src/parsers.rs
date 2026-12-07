@@ -159,7 +159,9 @@ pub(crate) fn parse_checking_method_duplicate(src: &str) -> Result<CheckingMetho
         "size" => Ok(CheckingMethod::Size),
         "size_name" => Ok(CheckingMethod::SizeName),
         "hash" => Ok(CheckingMethod::Hash),
-        _ => Err("Couldn't parse the search method (allowed: NAME, SIZE, SIZE_NAME, HASH)"),
+        "modified" | "name_timestamp_diff" => Ok(CheckingMethod::NameTimestampDiffHash),
+        "relpath_modified" | "relpath_diff" => Ok(CheckingMethod::RelativePathDiffHash),
+        _ => Err("Couldn't parse the search method (allowed: NAME, SIZE, SIZE_NAME, HASH, MODIFIED, RELPATH_MODIFIED)"),
     }
 }
 
@@ -368,5 +370,13 @@ mod tests {
         parse_minimum_segment_duration("-inf").unwrap_err();
         parse_audio_similarity_percent("nan").unwrap_err();
         parse_match_fraction("inf").unwrap_err();
+    }
+
+    #[test]
+    fn test_parse_checking_method_duplicate_modified() {
+        assert_eq!(parse_checking_method_duplicate("modified"), Ok(CheckingMethod::NameTimestampDiffHash));
+        assert_eq!(parse_checking_method_duplicate("NAME_TIMESTAMP_DIFF"), Ok(CheckingMethod::NameTimestampDiffHash));
+        assert_eq!(parse_checking_method_duplicate("relpath_modified"), Ok(CheckingMethod::RelativePathDiffHash));
+        assert_eq!(parse_checking_method_duplicate("RELPATH_DIFF"), Ok(CheckingMethod::RelativePathDiffHash));
     }
 }

@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,17 +12,18 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::common::cache::{
-    CACHE_BROKEN_FILES_VERSION, CACHE_CLEANING_INTERVAL_SECONDS, CACHE_DUPLICATE_PREHASH_VERSION, CACHE_DUPLICATE_VERSION, CACHE_IMAGE_VERSION, CACHE_VERSION,
-    CACHE_VIDEO_OPTIMIZE_VERSION, CACHE_VIDEO_VERSION, CLEANING_TIMESTAMPS_FILE, MEMORY_LIMIT,
+    CACHE_BROKEN_FILES_VERSION, CACHE_CLEANING_INTERVAL_SECONDS, CACHE_DUPLICATE_PREHASH_VERSION, CACHE_DUPLICATE_VERSION, CACHE_IMAGE_VERSION, CACHE_IO_BUFFER_SIZE,
+    CACHE_VERSION, CACHE_VIDEO_OPTIMIZE_VERSION, CACHE_VIDEO_VERSION, CLEANING_TIMESTAMPS_FILE, MEMORY_LIMIT,
 };
 use crate::common::config_cache_path::get_config_cache_path;
+use crate::common::fs_ops::{TempFileGuard, atomic_replace_from_temp, make_sibling_temp_path};
 use crate::common::traits::ResultEntry;
 use crate::tools::broken_files::BrokenEntry;
 use crate::tools::duplicate::DuplicateEntry;
 use crate::tools::exif_remover::ExifEntry;
 use crate::tools::same_music::MusicEntry;
 use crate::tools::similar_images::ImagesEntry;
-use crate::tools::similar_videos::VideosEntry;
+use crate::tools::similar_videos::{VideoAudioEntry, VideosEntry};
 use crate::tools::video_optimizer::{VideoCropEntry, VideoTranscodeEntry};
 
 #[derive(Debug, Clone, Default)]
@@ -144,6 +145,7 @@ enum CacheType {
     MusicFingerprints,
     SimilarImages,
     SimilarVideos,
+    SimilarVideosAudio,
     BrokenFiles,
     ExifRemover,
     VideoTranscode,
@@ -165,6 +167,8 @@ impl CacheType {
             Some(Self::SimilarImages)
         } else if filename.starts_with(&format!("cache_similar_videos_{CACHE_VIDEO_VERSION}__")) && filename.ends_with(".bin") {
             Some(Self::SimilarVideos)
+        } else if filename == format!("cache_similar_videos_audio_{CACHE_VERSION}.bin") {
+            Some(Self::SimilarVideosAudio)
         } else if filename == format!("cache_broken_files_{CACHE_BROKEN_FILES_VERSION}.bin") {
             Some(Self::BrokenFiles)
         } else if filename == format!("cache_exif_remover_{CACHE_VERSION}.bin") {
@@ -262,6 +266,7 @@ pub fn clean_all_cache_files(stop_flag: &Arc<AtomicBool>, cache_progress_sender:
             CacheType::MusicTags | CacheType::MusicFingerprints => clean_cache_file_typed::<MusicEntry>(&path, stop_flag, &checked_entries, &all_entries),
             CacheType::SimilarImages => clean_cache_file_typed::<ImagesEntry>(&path, stop_flag, &checked_entries, &all_entries),
             CacheType::SimilarVideos => clean_cache_file_typed::<VideosEntry>(&path, stop_flag, &checked_entries, &all_entries),
+            CacheType::SimilarVideosAudio => clean_cache_file_typed::<VideoAudioEntry>(&path, stop_flag, &checked_entries, &all_entries),
             CacheType::BrokenFiles => clean_cache_file_typed::<BrokenEntry>(&path, stop_flag, &checked_entries, &all_entries),
             CacheType::ExifRemover => clean_cache_file_typed::<ExifEntry>(&path, stop_flag, &checked_entries, &all_entries),
             CacheType::VideoTranscode => clean_cache_file_typed::<VideoTranscodeEntry>(&path, stop_flag, &checked_entries, &all_entries),
@@ -309,7 +314,7 @@ where
     let size_before = fs::metadata(cache_path).map_or(0, |m| m.len());
 
     let file = fs::File::open(cache_path).map_err(|e| format!("Cannot open file: {e}"))?;
-    let reader = BufReader::new(file);
+    let reader = BufReader::with_capacity(CACHE_IO_BUFFER_SIZE, file);
 
     let options = bincode::DefaultOptions::new().with_limit(MEMORY_LIMIT);
     let entries: Vec<T> = options.deserialize_from(reader).map_err(|e| format!("Cannot deserialize file: {e}"))?;
@@ -359,18 +364,22 @@ where
     let removed_count = original_count - remaining_count;
 
     let size_after = if removed_count > 0 {
-        let tmp_file_path = cache_path.with_extension("tmp");
+        let tmp_file_path = make_sibling_temp_path(cache_path, Some("tmp"));
+        let mut temp_guard = TempFileGuard::new(tmp_file_path.clone());
 
         let tmp_file = fs::File::create(&tmp_file_path).map_err(|e| format!("Cannot create temporary file: {e}"))?;
-        let writer = BufWriter::new(tmp_file);
+        let mut writer = BufWriter::with_capacity(CACHE_IO_BUFFER_SIZE, tmp_file);
         let options = bincode::DefaultOptions::new().with_limit(MEMORY_LIMIT);
         options
-            .serialize_into(writer, &filtered_entries)
+            .serialize_into(&mut writer, &filtered_entries)
             .map_err(|e| format!("Cannot serialize cleaned data to temporary file: {e}"))?;
+        writer.flush().map_err(|e| format!("Cannot flush temporary cache file: {e}"))?;
+        drop(writer);
 
         let new_size = fs::metadata(&tmp_file_path).map_or(size_before, |m| m.len());
 
-        fs::rename(&tmp_file_path, cache_path).map_err(|e| format!("Cannot replace original cache file: {e}"))?;
+        atomic_replace_from_temp(&tmp_file_path, cache_path, false).map_err(|e| format!("Cannot replace original cache file: {e}"))?;
+        temp_guard.disarm();
 
         debug!(
             "Cleaned cache file \"{}\": removed {} entries, {} remaining, size reduced from {} to {} bytes",

@@ -165,3 +165,7 @@ stage_optimizing_videos = Optimized { $items_stats } video ({ $size_stats })
 stage_optimizing_no_size_videos = Optimized { $items_stats } video
 stage_cleaning_exif = Cleaning EXIF from { $items_stats } file ({ $size_stats })
 stage_cleaning_no_size_exif = Cleaning EXIF from { $items_stats } file
+stage_diagnosing_modified = Diagnosing modified files { $items_stats }
+stage_repairing_files = Repairing { $items_stats } file ({ $size_stats })
+stage_repairing_no_size_files = Repairing { $items_stats } file
+core_audio_fingerprint_failed = Failed to calculate audio fingerprint for "{ $file }": { $reason }

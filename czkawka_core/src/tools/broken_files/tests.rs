@@ -439,3 +439,124 @@ fn test_multiple_avif_valid_and_broken() {
     assert_eq!(results.len(), 1, "Only the corrupted AVIF should be detected");
     assert!(results[0].has_errors());
 }
+
+fn build_valid_zip_bytes(payload: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let cursor = std::io::Cursor::new(Vec::new());
+    let mut writer = zip::ZipWriter::new(cursor);
+    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    writer.start_file("data.bin", options).unwrap();
+    writer.write_all(payload).unwrap();
+    writer.finish().unwrap().into_inner()
+}
+
+fn build_valid_pdn_bytes(width: u32, height: u32) -> Vec<u8> {
+    use std::io::Write as _;
+    let xml = format!(r#"<pdnImage width="{width}" height="{height}" layers="1"><custom/></pdnImage>"#).into_bytes();
+    let mut out = Vec::new();
+    out.extend_from_slice(b"PDN3");
+    let len = xml.len();
+    out.extend_from_slice(&[(len & 0xFF) as u8, ((len >> 8) & 0xFF) as u8, ((len >> 16) & 0xFF) as u8]);
+    out.extend_from_slice(&xml);
+    out.extend_from_slice(&[0x00, 0x01]);
+    out.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]);
+    out.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0B]);
+
+    let raw_pixels = vec![0x5Au8; (width * height * 4) as usize];
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(&raw_pixels).unwrap();
+    let gz = enc.finish().unwrap();
+
+    out.push(0u8);
+    out.extend_from_slice(&(65_536u32).to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&(gz.len() as u32).to_be_bytes());
+    out.extend_from_slice(&gz);
+    out
+}
+
+#[test]
+fn test_zip_deep_member_crc_corruption_detected() {
+    let dir = TempDir::new().unwrap();
+    let payload: Vec<u8> = (0..8192u32).map(|i| ((i * 31) ^ (i >> 3)) as u8).collect();
+    let valid_zip = build_valid_zip_bytes(&payload);
+
+    let healthy_path = dir.path().join("healthy.zip");
+    fs::write(&healthy_path, &valid_zip).unwrap();
+
+    // Flip a byte inside the compressed member payload while keeping the local header
+    // and central directory intact (a shallow ZipArchive::new check would miss this).
+    let mut corrupt_zip = valid_zip;
+    let payload_offset = 30 + "data.bin".len() + 16;
+    corrupt_zip[payload_offset] ^= 0xFF;
+    let broken_path = dir.path().join("corrupt_payload.zip");
+    fs::write(&broken_path, &corrupt_zip).unwrap();
+
+    let results = run_check(&dir, CheckedTypes::ARCHIVE);
+    assert_eq!(results.len(), 1, "Deep ZIP decompression must catch member payload/CRC corruption");
+    assert_eq!(results[0].path, broken_path);
+}
+
+#[test]
+fn test_broken_files_fix_items_mirror_zip_and_native_pdn() {
+    use crate::common::traits::FixingItems;
+    use crate::tools::broken_files::BrokenFilesFixParams;
+
+    let target_dir = TempDir::new().unwrap();
+    let mirror_dir = TempDir::new().unwrap();
+
+    let payload: Vec<u8> = (0..4096u32).map(|i| ((i * 17) ^ 0xA5) as u8).collect();
+    let valid_zip = build_valid_zip_bytes(&payload);
+    let mut corrupt_zip = valid_zip.clone();
+    let payload_offset = 30 + "data.bin".len() + 12;
+    corrupt_zip[payload_offset] ^= 0xFF;
+
+    let target_zip = target_dir.path().join("archive.zip");
+    let mirror_zip = mirror_dir.path().join("archive.zip");
+    fs::write(&target_zip, &corrupt_zip).unwrap();
+    fs::write(&mirror_zip, &valid_zip).unwrap();
+
+    let valid_pdn = build_valid_pdn_bytes(16, 16);
+    let mut corrupt_pdn = valid_pdn;
+    corrupt_pdn[4] = corrupt_pdn[4].wrapping_add(19);
+    corrupt_pdn.truncate(corrupt_pdn.len() - 5);
+    let target_pdn = target_dir.path().join("art.pdn");
+    fs::write(&target_pdn, &corrupt_pdn).unwrap();
+
+    let checked = CheckedTypes::ARCHIVE | CheckedTypes::IMAGE;
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    // Dry-run must detect both, preview repair, and not modify files or increment repaired count.
+    let mut finder = BrokenFiles::new(BrokenFilesParameters::new(checked));
+    finder.set_included_paths(vec![target_dir.path().to_path_buf()]);
+    finder.set_recursive_search(true);
+    finder.set_use_cache(false);
+    finder.set_dry_run(true);
+    finder.search(&stop_flag, None);
+    assert_eq!(finder.get_broken_files().len(), 2);
+
+    let mut fix_params = BrokenFilesFixParams {
+        reference_dirs: vec![mirror_dir.path().to_path_buf()],
+        allow_standalone_repair: true,
+        create_backup: true,
+        dry_run: true,
+    };
+    finder.fix_items(&stop_flag, None, fix_params.clone());
+    assert_eq!(finder.get_information().number_of_repaired_files, 0, "Dry-run must not report files as repaired");
+    assert_eq!(fs::read(&target_zip).unwrap(), corrupt_zip, "Dry-run must not modify archive.zip");
+    assert_eq!(fs::read(&target_pdn).unwrap(), corrupt_pdn, "Dry-run must not modify art.pdn");
+
+    // Live repair must restore archive.zip byte-for-byte from mirror and repair art.pdn natively.
+    finder.set_dry_run(false);
+    fix_params.dry_run = false;
+    finder.fix_items(&stop_flag, None, fix_params);
+    assert_eq!(finder.get_information().number_of_repaired_files, 2);
+    assert_eq!(finder.get_broken_files().len(), 0);
+    assert_eq!(fs::read(&target_zip).unwrap(), valid_zip, "ZIP must be restored byte-for-byte from healthy mirror");
+    assert!(target_dir.path().join("archive.zip.bak").exists(), "Backup file should be created for archive.zip");
+    assert!(target_dir.path().join("art.pdn.bak").exists(), "Backup file should be created for art.pdn");
+
+    // Re-scanning target_dir must report 0 broken files.
+    let after = run_check(&target_dir, checked);
+    assert_eq!(after.len(), 0, "Repaired directory should have 0 broken files, found: {after:?}");
+}
